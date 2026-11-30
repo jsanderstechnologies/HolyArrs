@@ -151,6 +151,33 @@ test('deleting one track with its file moves it to the holding folder; the album
 	await axe(page, 'album with history');
 });
 
+// A folder no scan can place is linked to its album by hand, from the
+// artist's album list, after a preview of the track each file takes.
+test('Link a folder shows each file and its track first, then links on confirm', async () => {
+	const spare = join(wren, 'Spare tapes');
+	mkdirSync(spare, { recursive: true });
+	writeFileSync(join(spare, '01 - Song 1.1.mp3'), 'audio spare one');
+	writeFileSync(join(spare, '02 - Song 1.2.mp3'), 'audio spare two');
+	await page.goto('/library?kind=artist');
+	await page.getByRole('link', { name: /Copper Wren/ }).first().click();
+	await page.getByTestId('artist-tabs').getByRole('tab', { name: 'Library' }).click();
+	await page.getByRole('button', { name: 'Link a folder to Low Orbit' }).click();
+	const sheet = page.getByTestId('link-folder');
+	await expect(sheet).toContainText('Pick the folder that holds this album.');
+	await sheet.getByRole('button', { name: 'Spare tapes' }).click();
+	const rows = sheet.getByTestId('link-preview').locator('li');
+	await expect(rows).toHaveCount(2);
+	await expect(rows.filter({ hasText: '01 - Song 1.1.mp3' })).toContainText('the track already has a file');
+	await expect(rows.filter({ hasText: '02 - Song 1.2.mp3' })).toContainText('track 02 Song 1.2');
+	await axe(page, 'link an album folder');
+	await sheet.getByRole('button', { name: 'Link 1 file' }).click();
+	await expect(sheet.getByRole('status')).toContainText('1 linked');
+	await expect(sheet.getByRole('status')).toContainText('1 not matched');
+	expect(existsSync(join(spare, '02 - Song 1.2.mp3'))).toBe(true);
+	await sheet.getByRole('button', { name: 'Done' }).click();
+	await expect(page.getByTestId('album').filter({ hasText: 'Low Orbit' }).getByTestId('album-count')).toHaveText('2 / 2');
+});
+
 test('the Calendar lists album release days under Music', async () => {
 	await page.goto('/calendar?titles=music&month=2019-04');
 	const entry = page.getByTestId('cal-cards').getByRole('link', { name: 'Harbour Songs' }).first();

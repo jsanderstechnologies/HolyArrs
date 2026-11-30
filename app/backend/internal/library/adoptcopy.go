@@ -57,6 +57,17 @@ func (s *Service) adoptMovieCopy(ctx context.Context, titleID, versionID int64, 
 	if !filepath.IsLocal(rel) || err != nil || !filepath.IsLocal(within) || !importer.InsideRealFile(root, abs) || !importer.InsideRealFile(lf.Path, abs) {
 		return f, fmt.Errorf("%w: choose a file inside this Version's folder", ErrCopyChoice)
 	}
+	if v.FolderName == "" {
+		// A flat Library folder holds every movie's files: only a file at
+		// its top that no other movie owns can be another copy.
+		owned, err := looseKnown(ctx, s.Store.Read(), lf.ID, FoldsCase(lf.Path))
+		if err != nil {
+			return f, err
+		}
+		if id, ok := owned[FolderKey(filepath.ToSlash(rel), FoldsCase(lf.Path))]; strings.Contains(filepath.ToSlash(rel), "/") || ok && id != titleID {
+			return f, fmt.Errorf("%w: choose a file of this movie, not one of another", ErrCopyChoice)
+		}
+	}
 	fi, err := os.Stat(abs)
 	if err != nil || !fi.Mode().IsRegular() || !videoExt[strings.ToLower(filepath.Ext(abs))] {
 		return f, fmt.Errorf("%w: choose an existing video file", ErrCopyChoice)
@@ -111,10 +122,24 @@ func (s *Service) adoptMovieCopy(ctx context.Context, titleID, versionID int64, 
 				}
 			}
 		}
+		// A copy gone from disk no longer fills the Version: it
+		// becomes a found note and the found file takes its place.
+		if slot.FileID != nil {
+			freed, err := mediafiles.UnlinkMissingTx(ctx, tx, *slot.FileID, s.now(), by)
+			if err != nil {
+				return err
+			}
+			if freed {
+				slot.FileID = nil
+			}
+		}
 		if slot.FileID != nil || slot.ActiveDownloadID != nil || slot.State == mediafiles.SlotRemoved {
 			return fmt.Errorf("%w: this Version already has a copy or download", ErrCopyChoice)
 		}
-		existing, err := database.Select[mediafiles.File](ctx, tx, "files", `version_id IN (SELECT id FROM versions WHERE library_folder_id = ?) AND lower(relative_path) = lower(?) AND state IN ('present','missing')`, lf.ID, filepath.ToSlash(rel))
+		// A removed title's files no longer hold their paths, as an undone
+		// import leaves them, so the file can be adopted again.
+		existing, err := database.Select[mediafiles.File](ctx, tx, "files", `version_id IN (SELECT v.id FROM versions v JOIN titles t ON t.id = v.title_id
+			WHERE v.library_folder_id = ? AND t.state != 'removed') AND lower(relative_path) = lower(?) AND state IN ('present','missing')`, lf.ID, filepath.ToSlash(rel))
 		if err != nil {
 			return err
 		}
@@ -137,7 +162,18 @@ func (s *Service) adoptMovieCopy(ctx context.Context, titleID, versionID int64, 
 				return err
 			}
 		}
-		_, err = tx.Exec(`UPDATE slots SET file_id = ?, state = 'in_library', last_reason = 'adopted an existing copy', updated_at = ?, updated_by = ? WHERE id = ?`, f.ID, database.FormatTime(s.now()), ActorText(by), slot.ID)
+		// Below good enough and kept up to date, the Slot looks for a better
+		// copy, as the other adoption paths do.
+		var pr mediafiles.PickRules
+		if err := database.Get(ctx, tx, "pick_rules", v.PickRulesID, &pr); err != nil {
+			return err
+		}
+		ge := mediafiles.OwnedReachesGoodEnoughFor(name, facts, t, pr.Body)
+		state, why := mediafiles.SlotInLibrary, "adopted an existing copy"
+		if !ge && t.KeepUpToDate && v.KeepUpToDate {
+			state, why = mediafiles.SlotBetterWanted, "adopted below good enough, so a better copy is sought"
+		}
+		_, err = tx.Exec(`UPDATE slots SET file_id = ?, good_enough = ?, state = ?, last_reason = ?, updated_at = ?, updated_by = ? WHERE id = ?`, f.ID, ge, string(state), why, database.FormatTime(s.now()), ActorText(by), slot.ID)
 		return err
 	})
 	if err == nil {

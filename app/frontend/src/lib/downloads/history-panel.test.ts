@@ -95,6 +95,8 @@ describe('panelView', () => {
 	});
 	it('a remove from the Downloader: files deleted, or kept and why', () => {
 		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { delete_files: true } })), ctx).line).toBe('Removed from downloader · files deleted');
+		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { moved_out: true } })), ctx).line).toBe("Moved out of HolyArrs's category in the downloader");
+		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { outside: true } })), ctx).line).toBe('Removed outside HolyArrs');
 		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { delete_files: false, kept: 'qBittorrent did not say where they are' } })), ctx).line).toBe('Removed from downloader · files kept: qBittorrent did not say where they are');
 	});
 	it('a rename: the new name and the old one', () => {
@@ -124,6 +126,19 @@ describe('panelView', () => {
 		expect(v.art?.square).toBe(true);
 		expect(facts(v)).toEqual([['When', 'Today, 10:00 PM'], ['By', 'agent-check']]);
 		expect(v.actions.map((a) => a.label)).toEqual(['Title page', 'Problems']);
+	});
+	it('a saved subtitle: language and score, the site as Source, the file (#823)', () => {
+		const v = panelView(one(ev('subtitle_saved', { TitleID: 2, title_name: 'The Matrix', Actor: { kind: 'job', id: 1 }, Data: { file_id: 4, language: 'en', path: 'The Matrix (1999)/The Matrix (1999).en.srt', score: 87, site: 'OpenSubtitles.com' } })), ctx);
+		expect(v.line).toBe('en · Score 87');
+		expect(facts(v)).toEqual([['When', 'Today, 10:00 PM'], ['Source', 'OpenSubtitles.com'], ['File', 'The Matrix (1999)/The Matrix (1999).en.srt']]);
+	});
+	it('a cleaned subtitle: what was removed, which steps ran and which were skipped (#823)', () => {
+		const v = panelView(one(ev('subtitle_cleaned', { TitleID: 2, title_name: 'The Matrix', Actor: { kind: 'job', id: 1 }, Data: { language: 'en', path: 'The Matrix (1999)/The Matrix (1999).en.srt', ads: 2, changed: 14, removed: ['Subtitles by x', 'www.site.com'], steps: ['ads', 'tags', 'caps'], skipped: ['capitals: the file is not in capitals'] } })), ctx);
+		expect(v.line).toBe('en · 2 ad lines removed, 14 lines tidied · Steps: Remove ad and credit lines, Remove formatting tags, Fix files written in all capitals · Skipped: capitals: the file is not in capitals');
+		expect([v.long, v.full]).toEqual([true, true]);
+		expect(facts(v)).toEqual([['When', 'Today, 10:00 PM'], ['File', 'The Matrix (1999)/The Matrix (1999).en.srt']]);
+		const bare = panelView(one(ev('subtitle_cleaned', { TitleID: 2, title_name: 'The Matrix', Data: { language: 'en' } })), ctx);
+		expect(bare.line).toBe('en');
 	});
 	it('a missing file: File missing, the file', () => {
 		const v = panelView(one(ev('file_missing', { TitleID: 1, title_name: "Grey's Anatomy", episode: 'S23E04 Love on the Brain', Actor: { kind: 'job', id: 1 }, Data: { path: "Grey's Anatomy/Season 23/x.mkv" } })), ctx);
@@ -179,6 +194,18 @@ describe('a removal waiting on a Downloader that is down', () => {
 		const v = panelView(one(ev('download_not_removed', { TitleID: 2, title_name: 'Heat', DownloadID: 4, Actor: { kind: 'user', id: 3 }, actor_name: 'Maya', Summary: 'qBit is not answering right now; HolyArrs tries again on the next sync' })), ctx);
 		expect(v.line).toBe('qBit is not answering right now; HolyArrs tries again on the next sync');
 		expect(v.verb.word).not.toMatch(/Removed|Deleted/);
+	});
+});
+
+describe('a failed search', () => {
+	it('shows why in the details, Source by Source', () => {
+		const summary = "no Source takes this title's tags: Mazepa: its tags (mazepa) are not on this title; Toloka: its tags (toloka) are not on this title";
+		const sources = [{ id: 2, name: 'Mazepa', why: 'its tags (mazepa) are not on this title' }, { id: 5, name: 'Toloka', why: 'its tags (toloka) are not on this title' }];
+		const v = panelView(one(ev('search_failed', { TitleID: 2, title_name: 'The Grinch', Summary: summary, Data: { sources } })), ctx);
+		expect(v.line).toBe('Search failed');
+		const why = v.facts.find((f) => f.label === 'Why')?.value ?? '';
+		expect(why).toContain('Mazepa');
+		expect(why).toContain('Toloka');
 	});
 });
 

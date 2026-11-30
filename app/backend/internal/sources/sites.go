@@ -3,6 +3,8 @@ package sources
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	htmlesc "html"
 	"net/http"
@@ -21,6 +23,23 @@ import (
 // Built-in sites: a Source with format "site" reads one of these sites
 // directly, with no Prowlarr or Jackett in between. Extra["site"] names it.
 const extraSiteKind = "site"
+
+// extraSiteUser is the Extra key of a person's user id on a built-in site
+// that asks for one beside the key (IPTorrents). It is not a secret.
+const extraSiteUser = "site_user"
+
+// extraSiteLogin is the Extra key of how a Source signs in to IPTorrents:
+// "cookie" for a browser cookie, empty for user id + passkey (the default,
+// and what every Source saved before the choice existed uses).
+const extraSiteLogin = "site_login"
+
+// extraSiteAgent is the Extra key of the browser user agent sent with an
+// IPTorrents cookie. A cookie made behind the site's bot check only works
+// with the browser that made it. It is not a secret.
+const extraSiteAgent = "site_agent"
+
+// iptCookieGone is what the person sees when the site no longer takes the cookie.
+const iptCookieGone = "IPTorrents no longer takes the cookie; copy a fresh one or switch to user ID + passkey"
 
 // Site describes one built-in site for the add form.
 type Site struct {
@@ -41,6 +60,7 @@ var Sites = []Site{
 	{ID: "knaben", Name: "Knaben", URL: "https://api.knaben.org", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
 	{ID: "torrentscsv", Name: "TorrentsCSV", URL: "https://torrents-csv.com", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
 	{ID: "subsplease", Name: "SubsPlease", URL: "https://subsplease.org", Kinds: []string{"tv"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	{ID: "yts", Name: "YTS", URL: "https://movies-api.accel.li", Kinds: []string{"movie"}, GapMS: 2500, PerHour: 100, TimeoutMS: 20000},
 	{ID: "iptorrents", Name: "IPTorrents", URL: "https://iptorrents.com", Private: true, Kinds: []string{"movie", "tv", "music"}, GapMS: 3000, PerHour: 60, TimeoutMS: 30000},
 	{ID: "torrentio", Name: "Torrentio", URL: "https://torrentio.strem.fun", Kinds: []string{"movie", "tv"}, GapMS: 1500, PerHour: 120, TimeoutMS: 20000},
 }
@@ -65,6 +85,9 @@ func (c *Client) siteCaps() (Caps, error) {
 	if s.ID == "torrentio" {
 		caps.Params["movie"] = []string{"imdbid"}
 		caps.Params["tvsearch"] = []string{"imdbid", "season", "ep"}
+	}
+	if s.ID == "yts" {
+		caps.Params["movie"] = []string{"q", "imdbid"}
 	}
 	for _, k := range s.Kinds {
 		caps.Categories = append(caps.Categories, DefaultCategories[k]...)
@@ -125,6 +148,8 @@ func (c *Client) siteSearch(ctx context.Context, q Query, observer func(string, 
 
 func (c *Client) siteCall(ctx context.Context, base, text string, q Query) ([]Item, error) {
 	switch c.cfg.Site {
+	case "yts":
+		return c.ytsSearch(ctx, base, q)
 	case "knaben":
 		body := map[string]any{"search_type": "100%", "search_field": "title", "query": text, "size": 100,
 			"hide_unsafe": true, "hide_xxx": true, "order_by": "seeders", "order_direction": "desc"}
@@ -167,66 +192,57 @@ func (c *Client) siteCall(ctx context.Context, base, text string, q Query) ([]It
 		}
 		return parseSubsPlease(raw)
 	case "iptorrents":
-		k := iptKeys(c.cfg.APIKey)
-		if k.cookie() == "" && (k.uid == "" || k.passkey == "") {
-			return nil, &Error{Kind: KindLoginRefused, Msg: "IPTorrents needs your cookie (uid and pass) or your RSS key (u and tp)"}
+		if c.cfg.SiteLogin == "cookie" {
+			cookie := iptCookie(c.cfg.APIKey)
+			if cookie == "" {
+				return nil, &Error{Kind: KindLoginRefused, Msg: "IPTorrents needs your browser cookie"}
+			}
+			raw, err := c.send(ctx, http.MethodGet, base+"/t?"+iptSearchValues(text).Encode(), nil, iptCookieHeader(cookie, c.cfg.SiteAgent))
+			if err != nil {
+				var se *Error
+				if errors.As(err, &se) && se.Kind == KindLoginRefused {
+					return nil, &Error{Kind: KindLoginRefused, Msg: iptCookieGone}
+				}
+				return nil, err
+			}
+			if iptSignIn(string(raw)) {
+				return nil, &Error{Kind: KindLoginRefused, Msg: iptCookieGone}
+			}
+			return parseIPTorrents(raw, base, "")
 		}
-		if k.cookie() == "" {
-			// Key only: the site's own RSS search.
-			addr := base + "/t.rss?u=" + url.QueryEscape(k.uid) + ";tp=" + url.QueryEscape(k.passkey) + ";download"
+		k := iptKeys(c.cfg.APIKey, c.cfg.SiteUser)
+		if k.uid != "" && k.passkey != "" {
+			// The site's own RSS: the newest list of the wanted categories, or a search of them.
+			addr := base + "/t.rss?u=" + url.QueryEscape(k.uid) + ";tp=" + url.QueryEscape(k.passkey)
+			for _, n := range iptCategories(q) {
+				addr += ";" + strconv.Itoa(n)
+			}
+			addr += ";download"
 			if text != "" {
 				addr += ";q=" + url.QueryEscape(text)
 			}
 			raw, err := c.send(ctx, http.MethodGet, addr, nil, nil)
 			if err != nil {
+				// The site answers a passkey it does not know with "404 Not Found".
+				var se *Error
+				if errors.As(err, &se) && se.Kind == KindBroken && strings.HasPrefix(se.Msg, "404") {
+					return nil, &Error{Kind: KindLoginRefused, Msg: iptRefused}
+				}
 				return nil, err
 			}
-			items, err := parseItems(raw, "torrent")
-			for i := range items {
-				items[i].Size = iptSize(items[i].Size, items[i].GUID)
-			}
-			return items, err
+			return parseIPTorrentsFeed(raw)
 		}
-		v := url.Values{"o": {"seeders"}}
-		if text != "" {
-			v.Set("q", text)
-		} else {
-			v.Set("o", "time")
+		if k.cookie() == "" {
+			return nil, &Error{Kind: KindLoginRefused, Msg: "IPTorrents needs your user id and your passkey"}
 		}
-		raw, err := c.send(ctx, http.MethodGet, base+"/t?"+v.Encode(), nil, http.Header{"Cookie": {k.cookie()}})
+		// A Source saved with a browser cookie and no passkey still reads the site's search page.
+		raw, err := c.send(ctx, http.MethodGet, base+"/t?"+iptSearchValues(text).Encode(), nil, http.Header{"Cookie": {k.cookie()}})
 		if err != nil {
 			return nil, err
 		}
 		return parseIPTorrents(raw, base, k.passkey)
 	case "torrentio":
-		if q.feed {
-			return nil, nil
-		}
-		imdb := strings.TrimSpace(q.IMDb)
-		if imdb == "" {
-			return nil, nil
-		}
-		if !strings.HasPrefix(imdb, "tt") {
-			imdb = "tt" + imdb
-		}
-		b := torrentioBase(base)
-		endpoint := b + "/stream/movie/" + url.PathEscape(imdb) + ".json"
-		if q.TV {
-			season := q.Season
-			if season <= 0 {
-				season = 1
-			}
-			ep := strings.TrimSpace(q.Episode)
-			if ep == "" {
-				ep = "1"
-			}
-			endpoint = fmt.Sprintf("%s/stream/series/%s:%d:%s.json", b, url.PathEscape(imdb), season, url.PathEscape(ep))
-		}
-		raw, err := c.send(ctx, http.MethodGet, endpoint, nil, nil)
-		if err != nil {
-			return nil, err
-		}
-		return parseTorrentio(raw, imdb)
+		return c.torrentioSearch(ctx, base, q)
 	}
 	return nil, &Error{Kind: KindBroken, Msg: "unknown built-in site"}
 }
@@ -235,7 +251,25 @@ func (c *Client) siteCall(ctx context.Context, base, text string, q Query) ([]It
 func knabenCategories(q Query) []int {
 	switch {
 	case q.feed:
-		return nil
+		// A feed read asks only for the kinds it wants; with no
+		// categories Knaben's 100 newest are mostly games and music.
+		var out []int
+		add := func(c int) {
+			if !slices.Contains(out, c) {
+				out = append(out, c)
+			}
+		}
+		for _, n := range q.Categories {
+			switch n / 1000 {
+			case 2:
+				add(3000000)
+			case 5:
+				add(2000000)
+			case 3:
+				add(1000000)
+			}
+		}
+		return out
 	case q.Music:
 		return []int{1000000}
 	case q.TV:
@@ -276,6 +310,7 @@ func parseKnaben(raw []byte) ([]Item, error) {
 		if it.GUID == "" {
 			it.GUID = h.Details
 		}
+		it.InfoURL = webLink(h.Details)
 		if hash := strings.ToLower(strings.TrimSpace(h.Hash)); releasename.ValidInfoHash(hash) {
 			it.InfoHash = hash
 		}
@@ -402,17 +437,78 @@ func magnetHash(xt string) string {
 	return ""
 }
 
-// iptKey is what a person gives for IPTorrents: their cookie (uid and pass,
-// plus anything else the site set) and, optionally, their RSS key (u and tp),
-// in one line such as "uid=1; pass=abc; tp=def".
+// IPTorrents category numbers. Each one holds its sub-categories; anime has
+// its own, apart from movies and shows.
+const (
+	iptMovies = 72
+	iptTV     = 73
+	iptMusic  = 75
+	iptAnime  = 60
+)
+
+// iptCategories gives the site's categories for a query: the one media type a
+// search is for, or for the newest list the types the Source's categories
+// name (all of them when it names none). The site's RSS answers with nothing
+// when no category is asked for and there are no search words.
+func iptCategories(q Query) []int {
+	var movie, tv, music bool
+	switch {
+	case !q.feed:
+		music = q.Music
+		tv = q.TV && !q.Music
+		movie = !tv && !music
+	default:
+		for _, n := range q.Categories {
+			switch n / 1000 {
+			case 2:
+				movie = true
+			case 3:
+				music = true
+			case 5:
+				tv = true
+			}
+		}
+		if !movie && !tv && !music {
+			movie, tv, music = true, true, true
+		}
+	}
+	var out []int
+	if movie {
+		out = append(out, iptMovies)
+	}
+	if tv {
+		out = append(out, iptTV)
+	}
+	if music {
+		out = append(out, iptMusic)
+	}
+	if movie || tv {
+		out = append(out, iptAnime)
+	}
+	return out
+}
+
+// iptKey is what a person gives for IPTorrents: their user id and their
+// passkey. A Source saved before the two had their own fields holds one line
+// instead, such as "u=1; tp=def" or a browser cookie "uid=1; pass=abc".
 type iptKey struct {
 	pairs   [][2]string
 	uid     string
 	passkey string
 }
 
-func iptKeys(raw string) iptKey {
-	var k iptKey
+// iptKeys reads the stored key. user is the user id kept beside it.
+func iptKeys(raw, user string) iptKey {
+	user = strings.TrimSpace(user)
+	k := iptKey{uid: user}
+	if !strings.Contains(raw, "=") {
+		k.passkey = strings.TrimSpace(raw)
+		return k
+	}
+	if _, query, ok := strings.Cut(raw, "?"); ok && strings.Contains(raw, "://") {
+		// A pasted RSS or download link from the site: read its query.
+		raw = query
+	}
 	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ';' || r == '&' || r == '\n' }) {
 		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
@@ -423,7 +519,9 @@ func iptKeys(raw string) iptKey {
 		case "tp", "torrent_pass", "passkey":
 			k.passkey = value
 		case "u":
-			k.uid = value
+			if user == "" {
+				k.uid = value
+			}
 		default:
 			if strings.EqualFold(name, "uid") && k.uid == "" {
 				k.uid = value
@@ -432,6 +530,37 @@ func iptKeys(raw string) iptKey {
 		}
 	}
 	return k
+}
+
+// iptSearchValues is the search page's query: best seeded first for a search,
+// newest first for the plain list.
+func iptSearchValues(text string) url.Values {
+	v := url.Values{"o": {"seeders"}}
+	if text != "" {
+		v.Set("q", text)
+	} else {
+		v.Set("o", "time")
+	}
+	return v
+}
+
+// iptCookie cleans a browser cookie as pasted: one line, without a leading
+// "Cookie:" that some browsers copy along.
+func iptCookie(raw string) string {
+	s := strings.Join(strings.Fields(raw), " ")
+	if len(s) > 7 && strings.EqualFold(s[:7], "cookie:") {
+		s = strings.TrimSpace(s[7:])
+	}
+	return strings.Trim(s, "; ")
+}
+
+// iptCookieHeader is the Cookie header, with the browser's user agent when one was given.
+func iptCookieHeader(cookie, agent string) http.Header {
+	h := http.Header{"Cookie": {cookie}}
+	if agent = strings.TrimSpace(agent); agent != "" {
+		h.Set("User-Agent", agent)
+	}
+	return h
 }
 
 // cookie is the Cookie header, empty when no pass was given.
@@ -451,10 +580,17 @@ func (k iptKey) cookie() string {
 }
 
 var (
-	iptRow     = regexp.MustCompile(`(?is)<tr[^>]*>(.*?)</tr>`)
-	iptTitle   = regexp.MustCompile(`(?is)<a[^>]+href="(/details\.php\?id=(\d+))"[^>]*>(.*?)</a>`)
+	iptTable = regexp.MustCompile(`(?is)<table\b[^>]*\bid\s*=\s*(?:"torrents"|'torrents'|torrents\b)[^>]*>(.*?)</table>`)
+	iptRow   = regexp.MustCompile(`(?is)<tr[^>]*>(.*?)</tr>`)
+	// The title link is the row's "hv" link; the site has pointed it at
+	// /t/<id> and at /details.php?id=<id> over time, so either address counts.
+	iptAnchor  = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
+	iptHref    = regexp.MustCompile(`(?is)\bhref\s*=\s*["']?([^"'\s>]+)`)
+	iptHV      = regexp.MustCompile(`(?is)\bclass\s*=\s*["'][^"']*\bhv\b`)
+	iptDetails = regexp.MustCompile(`(?i)^/(?:details\.php\?id=|t/)\d+`)
 	iptDL      = regexp.MustCompile(`(?is)href="(/download\.php/[^"]+\.torrent)"`)
-	iptCell    = regexp.MustCompile(`(?is)<td[^>]*>(.*?)</td>`)
+	iptCell    = regexp.MustCompile(`(?is)<td\b[^>]*>`)
+	iptTooltip = regexp.MustCompile(`(?is)<div\b[^>]*\bclass\s*=\s*["'][^"']*\btTip\b[^"']*["'][^>]*>.*?</div>`)
 	iptTags    = regexp.MustCompile(`(?s)<[^>]+>`)
 	iptSizeRe  = regexp.MustCompile(`(?i)([\d.,]+)\s*([KMGT]i?B)`)
 	iptSeeders = regexp.MustCompile(`(?is)class="[^"]*t_seeders[^"]*"[^>]*>\s*([\d,]+)`)
@@ -467,6 +603,9 @@ func cellText(s string) string {
 
 // parseSize reads "1.4 GB" style sizes.
 func parseSize(s string) int64 {
+	// HTML sizes can separate the value and unit with &nbsp; (or a narrow
+	// nonbreaking space), which regexp's ASCII-only \s does not match.
+	s = strings.Join(strings.Fields(cellText(s)), " ")
 	m := iptSizeRe.FindStringSubmatch(s)
 	if m == nil {
 		return 0
@@ -479,35 +618,94 @@ func parseSize(s string) int64 {
 	return int64(f * mult)
 }
 
-// iptSize keeps a size the RSS gave, or reads it from the item's text.
-func iptSize(size int64, text string) int64 {
-	if size > 0 {
-		return size
+var iptSwarm = regexp.MustCompile(`\(S:\s*([\d,]+)\s+L:\s*([\d,]+)\)`)
+
+const iptRefused = "IPTorrents refused the user id or the passkey; check both"
+
+// iptSignIn says whether a page is the site's sign-in page, which it shows
+// in place of an answer it refuses.
+func iptSignIn(page string) bool {
+	return strings.Contains(page, `name="password"`) || strings.Contains(strings.ToLower(page), "login.php") && !strings.Contains(page, "t_seeders")
+}
+
+// parseIPTorrentsFeed reads the site's RSS. Each item's description holds the
+// size, the category and the swarm, as "1.46 GB; TV/x265 (S:12 L:3)"; the
+// download link already carries the passkey.
+func parseIPTorrentsFeed(raw []byte) ([]Item, error) {
+	items, err := parseItems(raw, "torrent")
+	if err != nil {
+		if iptSignIn(string(raw)) {
+			return nil, &Error{Kind: KindLoginRefused, Msg: iptRefused}
+		}
+		return nil, err
 	}
-	return parseSize(text)
+	var x struct {
+		Items []struct {
+			Link      string `xml:"link"`
+			Enclosure struct {
+				URL string `xml:"url,attr"`
+			} `xml:"enclosure"`
+			Description string `xml:"description"`
+		} `xml:"channel>item"`
+	}
+	if xml.Unmarshal(raw, &x) != nil {
+		return items, nil
+	}
+	said := make(map[string]string, len(x.Items))
+	for _, it := range x.Items {
+		said[strings.TrimSpace(it.Link)] = it.Description
+		if it.Enclosure.URL != "" {
+			said[it.Enclosure.URL] = it.Description
+		}
+	}
+	for i := range items {
+		text := said[items[i].Link]
+		if items[i].Size == 0 {
+			items[i].Size = parseSize(text)
+		}
+		if m := iptSwarm.FindStringSubmatch(text); m != nil {
+			seeders, _ := strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+			leechers, _ := strconv.Atoi(strings.ReplaceAll(m[2], ",", ""))
+			items[i].Seeders, items[i].Peers = intPtr(seeders), intPtr(seeders+leechers)
+		}
+	}
+	return items, nil
 }
 
 // parseIPTorrents reads the site's search page. Download links get the
 // person's passkey when they gave one, so a Downloader can fetch them with no cookie.
 func parseIPTorrents(raw []byte, base, passkey string) ([]Item, error) {
 	page := string(raw)
-	if strings.Contains(page, `name="password"`) || strings.Contains(strings.ToLower(page), "login.php") && !strings.Contains(page, "t_seeders") {
-		return nil, &Error{Kind: KindLoginRefused, Msg: "IPTorrents shows its sign-in page; copy a fresh cookie from your browser"}
+	if iptSignIn(page) {
+		return nil, &Error{Kind: KindLoginRefused, Msg: "IPTorrents shows its sign-in page; give the Source your user id and your passkey instead of a cookie"}
+	}
+	// Featured tables sit above the results and may omit their row endings.
+	// Read the search table on full pages; keep accepting bare row samples.
+	if table := iptTable.FindStringSubmatch(page); table != nil {
+		page = table[1]
 	}
 	var out []Item
+	links := 0
 	for _, row := range iptRow.FindAllStringSubmatch(page, -1) {
 		r := row[1]
-		t := iptTitle.FindStringSubmatch(r)
 		d := iptDL.FindStringSubmatch(r)
-		if t == nil || d == nil {
+		if d == nil {
 			continue
 		}
-		it := Item{Title: cellText(t[3]), GUID: base + t[1], Link: base + d[1], Protocol: "torrent"}
+		links++
+		href, title := iptTitleLink(r)
+		if href == "" {
+			continue
+		}
+		it := Item{Title: title, GUID: base + href, Link: base + d[1], Protocol: "torrent"}
 		if passkey != "" {
 			it.Link += "?torrent_pass=" + url.QueryEscape(passkey)
 		}
-		for _, c := range iptCell.FindAllStringSubmatch(r, -1) {
-			if n := parseSize(cellText(c[1])); n > 0 && it.Size == 0 && !strings.Contains(c[1], "details.php") {
+		// HTML permits </td> to be omitted. The browser adds it when copying
+		// a row, but the original response may only contain the opening tags.
+		cells := iptCell.Split(r, -1)[1:]
+		for _, c := range cells {
+			if n := parseSize(cellText(c)); n > 0 && it.Size == 0 && !strings.Contains(c, "details.php") && !iptHV.MatchString(c) {
 				it.Size = n
 			}
 		}
@@ -519,36 +717,54 @@ func parseIPTorrents(raw []byte, base, passkey string) ([]Item, error) {
 				it.Peers = intPtr(n + p)
 			}
 		}
+		// Current pages use plain final columns: snatches, seeders, leechers.
+		// The optional files column changes earlier indexes, not these two.
+		if it.Seeders == nil && len(cells) >= 9 {
+			seeds, se := strconv.Atoi(strings.ReplaceAll(cellText(cells[len(cells)-2]), ",", ""))
+			leeches, le := strconv.Atoi(strings.ReplaceAll(cellText(cells[len(cells)-1]), ",", ""))
+			if se == nil && le == nil && seeds >= 0 && leeches >= 0 {
+				it.Seeders, it.Peers = intPtr(seeds), intPtr(seeds+leeches)
+			}
+		}
 		if it.Title != "" {
 			out = append(out, it)
 		}
 	}
+	if links > 0 && len(out) == 0 {
+		// Rows with files but no readable name: the page changed shape. Say so
+		// rather than report an empty, healthy search.
+		return nil, &Error{Kind: KindBroken, Msg: "IPTorrents answered with a list HolyArrs could not read"}
+	}
 	return out, nil
 }
 
-// torrentioBase strips a trailing /manifest.json (and trailing slashes) so a
-// user can paste their full Torrentio manifest.json URL directly.
-func torrentioBase(base string) string {
-	b := strings.TrimRight(strings.TrimSpace(base), "/")
-	b = strings.TrimSuffix(b, "/manifest.json")
-	return strings.TrimRight(b, "/")
+// iptTitleLink finds a row's title link: the link classed "hv", or else the
+// first link to a details page. It gives the link's address and its text.
+func iptTitleLink(row string) (href, title string) {
+	var fallback [2]string
+	for _, a := range iptAnchor.FindAllStringSubmatch(row, -1) {
+		h := iptHref.FindStringSubmatch(a[1])
+		if h == nil {
+			continue
+		}
+		addr, text := htmlesc.UnescapeString(h[1]), cellText(iptTooltip.ReplaceAllString(a[2], ""))
+		if text == "" || !strings.HasPrefix(addr, "/") || strings.HasPrefix(addr, "/download.php") {
+			continue
+		}
+		if iptHV.MatchString(a[1]) {
+			return addr, text
+		}
+		if fallback[0] == "" && iptDetails.MatchString(addr) {
+			fallback = [2]string{addr, text}
+		}
+	}
+	return fallback[0], fallback[1]
 }
 
 // siteTest reads the site's newest list; TorrentsCSV and Torrentio have none, so they run a lightweight check.
 func (c *Client) siteTest(ctx context.Context) (int, error) {
 	if c.cfg.Site == "torrentio" {
-		b := torrentioBase(c.cfg.URL)
-		raw, err := c.send(ctx, http.MethodGet, b+"/manifest.json", nil, nil)
-		if err != nil {
-			return 0, err
-		}
-		var m struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(raw, &m); err != nil || m.ID == "" {
-			return 0, &Error{Kind: KindBroken, Msg: "Torrentio manifest.json did not return a valid Stremio manifest"}
-		}
-		return 1, nil
+		return c.torrentioTest(ctx)
 	}
 	q := Query{feed: true}
 	if c.cfg.Site == "torrentscsv" {
@@ -556,81 +772,6 @@ func (c *Client) siteTest(ctx context.Context) (int, error) {
 	}
 	items, err := c.siteSearch(ctx, q, c.cfg.Observe)
 	return len(items), err
-}
-
-var (
-	torrentioSeedRe = regexp.MustCompile(`👤\s*(\d+)`)
-	torrentioSizeRe = regexp.MustCompile(`💾\s*([0-9]+(?:\.[0-9]+)?)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB|B)\b`)
-	torrentioHashRe = regexp.MustCompile(`(?i)\b([0-9a-f]{40})\b`)
-)
-
-func parseTorrentio(raw []byte, imdb string) ([]Item, error) {
-	var resp struct {
-		Streams []struct {
-			Name          string `json:"name"`
-			Title         string `json:"title"`
-			InfoHash      string `json:"infoHash"`
-			URL           string `json:"url"`
-			BehaviorHints struct {
-				Filename string `json:"filename"`
-			} `json:"behaviorHints"`
-		} `json:"streams"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, &Error{Kind: KindBroken, Msg: "Torrentio returned unreadable JSON"}
-	}
-	now := time.Now().UTC()
-	out := make([]Item, 0, len(resp.Streams))
-	for _, s := range resp.Streams {
-		hash := strings.ToLower(strings.TrimSpace(s.InfoHash))
-		if hash == "" && s.URL != "" {
-			if m := torrentioHashRe.FindStringSubmatch(s.URL); len(m) == 2 {
-				hash = strings.ToLower(m[1])
-			}
-		}
-		if hash == "" {
-			continue
-		}
-		title := strings.TrimSpace(strings.SplitN(s.Title, "\n", 2)[0])
-		if title == "" && s.BehaviorHints.Filename != "" {
-			title = strings.TrimSpace(s.BehaviorHints.Filename)
-		}
-		if title == "" {
-			continue
-		}
-		it := Item{
-			Title:     title,
-			GUID:      hash,
-			Link:      "magnet:?xt=urn:btih:" + hash + "&dn=" + url.QueryEscape(title),
-			Protocol:  "torrent",
-			InfoHash:  hash,
-			IMDb:      imdb,
-			Published: now,
-		}
-		if m := torrentioSeedRe.FindStringSubmatch(s.Title); len(m) == 2 {
-			if n, err := strconv.Atoi(m[1]); err == nil {
-				it.Seeders = intPtr(n)
-			}
-		}
-		if m := torrentioSizeRe.FindStringSubmatch(s.Title); len(m) == 3 {
-			if val, err := strconv.ParseFloat(m[1], 64); err == nil {
-				var mult float64 = 1
-				switch strings.ToUpper(m[2]) {
-				case "KB", "KIB":
-					mult = 1024
-				case "MB", "MIB":
-					mult = 1024 * 1024
-				case "GB", "GIB":
-					mult = 1024 * 1024 * 1024
-				case "TB", "TIB":
-					mult = 1024 * 1024 * 1024 * 1024
-				}
-				it.Size = int64(val * mult)
-			}
-		}
-		out = append(out, it)
-	}
-	return out, nil
 }
 
 // FileHeader gives the headers src's own site needs to hand out a Release
@@ -646,7 +787,18 @@ func FileHeader(ctx context.Context, src domain.Source, sec SecretReader) (http.
 	if err != nil {
 		return nil, err
 	}
-	if c := iptKeys(cfg.APIKey).cookie(); c != "" {
+	if cfg.SiteLogin == "cookie" {
+		if c := iptCookie(cfg.APIKey); c != "" {
+			return iptCookieHeader(c, cfg.SiteAgent), nil
+		}
+		return nil, nil
+	}
+	k := iptKeys(cfg.APIKey, cfg.SiteUser)
+	if k.uid != "" && k.passkey != "" {
+		// Links from the site's RSS carry the passkey; they need no cookie.
+		return nil, nil
+	}
+	if c := k.cookie(); c != "" {
 		return http.Header{"Cookie": {c}}, nil
 	}
 	return nil, nil

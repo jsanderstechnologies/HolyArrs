@@ -319,6 +319,60 @@ test('the owner sets up single sign-on in Settings, and the sign-in page offers 
 	const visitor = await fresh(browser);
 	await visitor.goto('/login');
 	await expect(visitor.getByRole('button', { name: /single sign-on/i })).toBeVisible();
+	// A provider's answer to a browser that did not start the sign-in (a home-screen app, an in-app browser) lands on the sign-in page with a plain message, not a bare error.
+	await visitor.goto('/api/v1/auth/oidc/callback?state=started-elsewhere&code=unused');
+	await expect(visitor).toHaveURL(/\/login\?sso=elsewhere$/);
+	await expect(visitor.getByText('That sign-in was started in a different browser or took too long. Try again here.')).toBeVisible();
+
+	// Pressed at another address than the callback's, the server names the address to go on at (here faked as this one): the page goes to its /login?sso=start, which starts the sign-in by itself, once. Told to go elsewhere again, it stops with a plain message.
+	let starts = 0;
+	await visitor.route('**/api/v1/auth/oidc/start', (route) => {
+		starts++;
+		return route.fulfill({ json: { continue_at: new URL('/login?sso=start', visitor.url()).href } });
+	});
+	await visitor.goto('/login');
+	await visitor.getByRole('button', { name: /single sign-on/i }).click();
+	await expect(visitor.getByText("Single sign-on didn't finish. Try again, or sign in another way.")).toBeVisible();
+	await expect(visitor).toHaveURL(/\/login$/);
+	expect(starts).toBe(2);
+	// A reload does not start it again, and no other address of the sign-in page does.
+	await visitor.reload();
+	await visitor.goto('/login?sso=other');
+	await expect(visitor.getByRole('button', { name: /single sign-on/i })).toBeVisible();
+	expect(starts).toBe(2);
+	// At the callback's own address, /login?sso=start goes straight to the provider.
+	await visitor.unroute('**/api/v1/auth/oidc/start');
+	await visitor.goto('/login?sso=start');
+	await expect(visitor.getByLabel('Username')).toBeVisible();
+	await expect(visitor).toHaveURL(/\/oidc\//);
+	// Back from the provider is the plain sign-in page, not a second start.
+	await visitor.goBack();
+	await expect(visitor).toHaveURL(/\/login$/);
+	await expect(visitor.getByRole('button', { name: /single sign-on/i })).toBeVisible();
+
+	// A proof asked for at another address is one here too, and the page it was asked on is kept for the way back.
+	let asked: unknown;
+	await visitor.route('**/api/v1/auth/oidc/start', (route) => {
+		asked = route.request().postDataJSON();
+		return route.fulfill({ json: { auth_url: new URL('/login?asked=1', visitor.url()).href } });
+	});
+	await visitor.goto('/login?sso=start&fresh=1&next=%2Fsettings%2Fusers');
+	await expect(visitor).toHaveURL(/\/login\?asked=1$/);
+	expect(asked).toEqual({ fresh: true });
+	expect(await visitor.evaluate(() => sessionStorage.getItem('holyarrs-sso-next'))).toBe('/settings/users');
+	await visitor.evaluate(() => sessionStorage.removeItem('holyarrs-sso-next'));
+	await visitor.unroute('**/api/v1/auth/oidc/start');
+
+	// Linking from My account at another address names the address instead: the sign-in that links does not exist there.
+	await own.route('**/api/v1/auth/oidc/link', (route) => route.fulfill({ json: { link_at: 'https://media.example.test' } }));
+	await own.goto('/settings/account');
+	await own.getByTestId('link-sign-in').click();
+	await confirmIfAsked(own.locator('#linked-me'));
+	await own.locator('#linked-me').getByRole('button', { name: 'Single sign-on' }).click();
+	await expect(own.locator('#linked-me').getByRole('alert')).toHaveText('Single sign-on can only be linked at https://media.example.test. Open HolyArrs there, sign in and link it again.');
+	await expect(own).toHaveURL(/\/settings\/account$/);
+	await own.unroute('**/api/v1/auth/oidc/link');
+	await own.goto('/settings/sign-in');
 
 	// Turn it off again so later tests see the sign-in page as before.
 	await form.getByText('Show the single sign-on button on the sign-in page').click();
@@ -352,6 +406,8 @@ test('single sign-on links are undone: the owner unlinks a person, and the owner
 	const pat = await fresh(browser);
 	await pat.goto('/login');
 	await pat.getByRole('button', { name: /single sign-on/i }).click();
+	// The provider's page, not the sign-in page still on screen: its Username box is the one to fill.
+	await pat.waitForURL(/\/oidc\/auth/);
 	await pat.getByLabel('Username').fill('pat');
 	await pat.getByRole('button', { name: 'Sign in' }).click();
 	await expect(pat).toHaveURL(/\/$/, { timeout: 15_000 });
@@ -441,4 +497,44 @@ test('a save on a host name HolyArrs does not know says why and where to add the
 	await expect(page.getByText(/Settings > Sign-in and security > Allowed host names/)).toBeVisible();
 	await expect(page).toHaveURL(/\/login/);
 	await page.context().close();
+});
+
+test('the owner shares one link that two people join through, then takes it back', async ({ browser }) => {
+	await own.goto('/settings/users');
+	await own.getByRole('button', { name: 'Invite someone' }).click();
+	await own.getByLabel('Note for yourself').fill('Family');
+	// The options for a shared link are folded away under More options.
+	await own.locator('#inv-more summary').click();
+	await own.getByLabel('People who can join').fill('0');
+	// 0 days is a link with no end date.
+	await own.getByLabel('Days the link lasts').fill('0');
+	await own.getByRole('button', { name: 'Make an invite link' }).click();
+	await expect(own.locator('.fresh')).toContainText('shown only once');
+	const link = (await own.locator('.fresh code').textContent())!.trim();
+
+	for (const name of ['famone', 'famtwo']) {
+		const p = await fresh(browser);
+		await p.goto(new URL(link).pathname);
+		await p.getByLabel('Name').fill(name);
+		await p.getByLabel('Password', { exact: true }).fill(memberPw);
+		await p.getByLabel('Confirm password').fill(memberPw);
+		await p.getByRole('button', { name: 'Join and sign in' }).click();
+		await expect(p).toHaveURL(/\/$/);
+		await p.context().close();
+	}
+
+	await own.reload();
+	const row = own.locator('#invites-card li', { hasText: 'Family' });
+	await expect(row).toContainText('Open, no end date');
+	await expect(row).toContainText('Joined: 2 (famone, famtwo)');
+
+	// Taking it back ends the link but keeps who joined.
+	await row.getByRole('button', { name: 'Revoke' }).click();
+	await expect(row).toContainText('Ended');
+	await expect(row).toContainText('Joined: 2 (famone, famtwo)');
+	await expect(row.getByRole('button', { name: 'Revoke' })).toHaveCount(0);
+	const late = await fresh(browser);
+	await late.goto(new URL(link).pathname);
+	await expect(late.getByRole('alert')).toContainText('used up');
+	await late.context().close();
 });

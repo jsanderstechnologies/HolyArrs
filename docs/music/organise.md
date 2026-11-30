@@ -87,7 +87,7 @@ When files are imported, renamed or deleted, your media servers rescan that albu
 
 **Symptom:** an album folder is left alone.
 **Cause:** its name matched no album of the artist, or it is an album kind you leave out, such as a single or a live album.
-**Fix:** rename the folder to "Album (Year)" and scan again, or use **Look up**.
+**Fix:** rename the folder to "Album (Year)" and scan again, or use **Look up**. You can also open the artist, press the folder button on the album and pick the folder: HolyArrs shows the track each file would take, and links them only when you confirm.
 
 **Symptom:** files are left alone.
 **Cause:** their names and tags did not point to one track.

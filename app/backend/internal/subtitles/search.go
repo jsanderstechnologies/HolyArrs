@@ -1,6 +1,7 @@
 package subtitles
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 	"io"
 	"os"
 	"path"
@@ -34,18 +36,22 @@ type SearchOptions struct {
 	// NoTranslate never queues a translation; the search a failed translation
 	// falls back to sets it.
 	NoTranslate bool
+	// NoMake never queues a plugin site's subtitle; the search a failed one
+	// falls back to sets it.
+	NoMake bool
 }
 
 // Outcome is what a search did for one wanted language.
 type Outcome struct {
 	Want    Want     `json:"want"`
-	Result  string   `json:"result"` // saved, upgraded, none_good_enough, failed, kept or translating
+	Result  string   `json:"result"` // saved, upgraded, none_good_enough, failed, kept, translating or making
 	Path    string   `json:"path,omitempty"`
 	Score   int      `json:"score,omitempty"`
 	Site    string   `json:"site,omitempty"`
 	Reason  string   `json:"reason,omitempty"`
 	Made    string   `json:"made,omitempty"`    // a machine-made file stood in, see Subtitle.Made
 	Choices []Scored `json:"choices,omitempty"` // filled only for Show searches
+	Covered []Have   `json:"covered,omitempty"` // Show searches: what the File already has that meets this want
 }
 
 // SearchResult is the outcome of searching one File.
@@ -71,6 +77,9 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 	fc, err := s.load(ctx, fileID)
 	if err != nil {
 		return res, err
+	}
+	if fc.look {
+		return SearchResult{}, mediafiles.ErrLookOnly
 	}
 	st, err := s.look(ctx, fc, by)
 	if err != nil {
@@ -104,12 +113,24 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 			}
 			for _, w := range st.Wish.Wants {
 				if meets(w, Have{Language: sv.Language, Forced: sv.Forced, HearingImpaired: sv.HearingImpaired}) {
+					if opt.Show && hasTarget(targets, w) {
+						break // a second saved file for the same want would list the same results twice
+					}
 					t := target{want: w, beat: *sv.Score, old: sv}
 					if stop {
 						t.beat = -1
 					}
 					targets = append(targets, t)
 					break
+				}
+			}
+		}
+		if opt.Show {
+			// A person choosing by hand sees results for every wanted language,
+			// even one a built-in or found file already covers.
+			for _, w := range st.Wish.Wants {
+				if !hasTarget(targets, w) {
+					targets = append(targets, target{want: w, beat: -1})
 				}
 			}
 		}
@@ -120,8 +141,11 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 	set := ReadSettings(ctx, s.Store.Read())
 	pass := set.PassMark(fc.item.Kind)
 	v := fc.videoFacts()
-	q := sites.Query{Kind: fc.item.Kind, Title: v.Title, Year: v.Year, Season: v.Season, Episode: v.Episode, ReleaseName: v.ReleaseName,
+	q := sites.Query{FileID: fc.file.ID, Kind: fc.item.Kind, Title: v.Title, Year: v.Year, Season: v.Season, Episode: v.Episode, ReleaseName: v.ReleaseName,
 		IMDb: fc.title.SourceIDs["imdb"], TMDB: fc.title.SourceIDs["tmdb"], TVDB: fc.title.SourceIDs["tvdb"]}
+	if _, err := os.Stat(fc.video()); err == nil {
+		q.File = fc.video() // for sites that hash the file their own way
+	}
 	if h, err := s.videoHash(ctx, fc, set); err == nil && h != "" {
 		q.Hash = h // hash-matching sites use it and the rest ignore it
 		if st, err := os.Stat(fc.video()); err == nil {
@@ -178,6 +202,11 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 		s.recovered(ctx, r)
 		bySite[r.Name] = r
 		for _, c := range cands[:min(len(cands), MaxCandidatesPerSite)] {
+			if r.Kind == "plugin" {
+				// A plugin site never offers a file made by a person, and it
+				// writes its file from this very File.
+				c = fromThisFile(c, v)
+			}
 			if c.MachineMade != "" && !r.MachineMade {
 				continue // the site's machine-made switch is off
 			}
@@ -194,12 +223,21 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 				continue
 			}
 			c.Score = ScoreCandidate(v, t.want, c.Candidate)
+			if c.MachineMade == sites.Transcribed {
+				// Listed and ranked at the score it is saved with; its parts stay.
+				c.Score.Total = stopgapScore(c.MachineMade, c.Score.Total)
+			}
 			choices = append(choices, c)
 		}
 		Rank(choices)
 		out := Outcome{Want: t.want}
 		if opt.Show {
 			out.Result, out.Choices = "shown", choices
+			for _, h := range st.Haves {
+				if meets(t.want, h) {
+					out.Covered = append(out.Covered, h)
+				}
+			}
 			res.Outcomes = append(res.Outcomes, out)
 			continue
 		}
@@ -250,7 +288,7 @@ func (s *Service) afterTarget(ctx context.Context, fc *fileCtx, t target, out *O
 		s.event(ctx, &domain.Event{Actor: by, Kind: kind, TitleID: &titleID, SlotID: &slotID,
 			Summary: fmt.Sprintf("%s %s subtitle from %s (score %d)", verb, fmtWant(t.want), out.Site, out.Score),
 			Data:    map[string]any{"file_id": fileID, "language": t.want.Language, "path": out.Path, "score": out.Score, "site": out.Site}, GroupKey: "subtitles:" + itoa(fileID)})
-	case "none_good_enough", "translating":
+	case "none_good_enough", "translating", "making":
 		next := now().Add(time.Duration(set.SearchHours) * time.Hour)
 		_ = s.Store.Write(ctx, func(tx *sql.Tx) error {
 			var first sql.NullString
@@ -266,8 +304,8 @@ func (s *Service) afterTarget(ctx context.Context, fc *fileCtx, t target, out *O
 				database.FormatTime(now()), database.FormatTime(now()), database.FormatTime(next), database.FormatTime(now()), fileID, t.want.Language, t.want.Forced)
 			return err
 		})
-		if out.Result == "translating" {
-			return // the translation Job writes its own Event
+		if out.Result == "translating" || out.Result == "making" {
+			return // the translation or make Job writes its own Event
 		}
 		s.event(ctx, &domain.Event{Actor: by, Kind: EventNoneGood, TitleID: &titleID, SlotID: &slotID,
 			Summary: fmt.Sprintf("No %s subtitle reached the Pass mark", fmtWant(t.want)),
@@ -290,13 +328,20 @@ func (s *Service) fetchAndSave(ctx context.Context, fc *fileCtx, t target, c Sco
 		s.pause(ctx, r, err)
 		return "", err
 	}
+	return s.saveDownloaded(ctx, fc, t, c, r, data, set, by)
+}
+
+// saveDownloaded checks a downloaded candidate and saves it beside the
+// video, holding any replaced subtitle aside. It returns the saved path.
+func (s *Service) saveDownloaded(ctx context.Context, fc *fileCtx, t target, c Scored, r SiteRow, data []byte, set Settings, by domain.Actor) (string, error) {
 	entries, err := subtext.Unpack(data, c.Key+"."+c.Format)
 	if err != nil {
 		s.failed(ctx, fc, t.want, c.Site, err, by)
 		return "", err
 	}
 	e := pickEntry(entries)
-	text, err := subtext.Clean(e.Data, e.Format)
+	// The language picks the old encodings to try on a file that is not Unicode.
+	text, err := subtext.CleanFor(e.Data, e.Format, cmp.Or(c.Language, t.want.Language))
 	if err != nil {
 		s.failed(ctx, fc, t.want, c.Site, err, by)
 		return "", err
@@ -375,7 +420,7 @@ var ErrNotOurs = errors.New("a subtitle file HolyArrs did not save is at that na
 // holding folder if the app saved it; otherwise the save is refused.
 func (s *Service) save(ctx context.Context, fc *fileCtx, row *Subtitle, text, format string, set Settings, old *Subtitle, by domain.Actor) (string, error) {
 	rel := SubtitleName(fc.file.RelativePath, row.Language, row.HearingImpaired, row.Forced, set.HISuffix, format)
-	return s.writeAt(ctx, fc, row, text, rel, old, by)
+	return s.saveClean(ctx, fc, row, text, format, rel, set, old, by)
 }
 
 type heldSubtitle struct {
@@ -741,4 +786,14 @@ func (s *Service) turnedDown(ctx context.Context, fileID int64) map[string]bool 
 		}
 	}
 	return out
+}
+
+// hasTarget reports whether a target for w's language and forced flag is listed.
+func hasTarget(targets []target, w Want) bool {
+	for _, t := range targets {
+		if t.want.Language == w.Language && t.want.Forced == w.Forced {
+			return true
+		}
+	}
+	return false
 }

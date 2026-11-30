@@ -7,6 +7,8 @@
 	import AskMovieDialog from './AskMovieDialog.svelte';
 	import AskAllSheet from './AskAllSheet.svelte';
 	import { lineNews, loadChoices, type AskAllLine } from './ask-all.ts';
+	import { askQualities } from './four-k-ready.ts';
+	import { manyQualities } from './quality-row.ts';
 	import { loadDetails } from '../metadata/index.ts';
 	import { seasonWords } from '../shows/index.ts';
 	import { savedDefaults } from '../mediafiles/index.ts';
@@ -86,6 +88,8 @@
 		if (!tmdb || asking) return;
 		current = c;
 		if (act === 'ask' && c.kind === 'movie') return askMovie?.open({ tmdb, name: c.name, year: c.year, ask: c.ask });
+		// Folders or Pick rules that failed or never came are asked for again, so the sheet is not stuck saying there are none.
+		if (act === 'add' && manage && (choicesFailed || !foldersLoaded || !rules.length)) loadAddChoices();
 		asking = c.key;
 		try {
 			const d = await loadDetails(api.get, c.kind as 'movie' | 'show', tmdb);
@@ -101,16 +105,24 @@
 		}
 	}
 
-	/** One tap asks for the whole title (every season of a show) with no sheet; the card then reads as asked. */
+	/** One tap asks for the whole title (every season of a show) with no sheet; the card then reads as asked. A person who may pick from more than one quality gets the request sheet instead, so the tap never picks the quality for them. */
 	export async function askNow(c: ExploreCard) {
 		const tmdb = cardTmdb(c);
 		if (!tmdb || asking || (c.kind !== 'movie' && c.kind !== 'show')) return;
-		current = c;
 		asking = c.key;
+		if (manyQualities((await askQualities())[c.kind])) {
+			asking = '';
+			return open(c, 'ask');
+		}
+		current = c;
 		try {
 			const r = await api.post<{ ask: Ask; joined: boolean; already: boolean }>('/asks', c.kind === 'movie' ? { id: `tmdb:${tmdb}`, follow: true } : { kind: 'show', id: `tmdb:${tmdb}`, seasons: [], follow: true });
 			asked(r, c.name);
 		} catch (err) {
+			if (err instanceof ApiError && err.status === 409 && typeof err.body.server === 'string' && err.body.server) {
+				toasts.push(t('requests.quick.onServer', { name: c.name, server: err.body.server }), 'info');
+				return;
+			}
 			if (err instanceof ApiError && err.status === 409 && typeof err.body.title_id === 'number') {
 				refused(err.body);
 				const id = err.body.title_id;
@@ -139,7 +151,7 @@
 
 	function added(title: TitleView) {
 		if (current) askedHere = new Map([...askedHere, [current.key, { titleId: title.id }]]);
-		toasts.push(t('requests.quick.added', { name: title.name }), 'ok');
+		toasts.push(t('requests.quick.added', { name: title.name }), 'ok', { href: `/library/${title.id}` });
 		onadded?.(title);
 	}
 
@@ -164,8 +176,8 @@
 </script>
 
 {#if manage}
-	<AddMovieDialog bind:this={addMovie} {folders} {rules} {gateDefault} onadded={(_m, title) => added(title)} />
-	<AddShowDialog bind:this={addShow} {folders} {rules} defaults={showDefaults} onadded={(_s, title) => added(title)} />
+	<AddMovieDialog bind:this={addMovie} {folders} {rules} {gateDefault} loaded={foldersLoaded} failed={choicesFailed} onretry={loadAddChoices} onadded={(_m, title) => added(title)} />
+	<AddShowDialog bind:this={addShow} {folders} {rules} defaults={showDefaults} loaded={foldersLoaded} failed={choicesFailed} onretry={loadAddChoices} onadded={(_s, title) => added(title)} />
 	<AskAllSheet bind:this={askAllSheet} online={allLine} {folders} {rules} {gateDefault} loaded={foldersLoaded} failed={choicesFailed} onretry={loadAddChoices} />
 {:else if mayAsk}
 	<AskAllSheet bind:this={askAllSheet} online={allLine} />

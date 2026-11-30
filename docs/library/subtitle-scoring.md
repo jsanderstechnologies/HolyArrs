@@ -7,7 +7,7 @@ sidebar: { order: 4 }
 
 How HolyArrs scores a subtitle, when it searches, and how each Subtitle site behaves.
 
-For setup, see [Subtitles](subtitles.md). Subtitle sites are held back in the first release, see [Held-back features](../run/updates.md#held-back-features).
+For setup, see [Subtitles](subtitles.md).
 
 ## Change the Pass mark
 
@@ -122,8 +122,14 @@ A better subtitle must score higher than the one it replaces.
 | OpenSubtitles.com | movies and shows | API key, user name and password | Searches use the key; downloads sign in. Matches by file hash, then IMDb or TMDB id, then name. Machine translations are left out. |
 | subdl | movies and shows | API key | Searches by TMDB id, IMDb id or name. The download count resets at midnight UTC. |
 | Gestdown | shows | none | Show subtitles from Addic7ed. |
+| Titlovi | movies and shows | none | Croatian, Serbian, Bosnian, Slovenian and Macedonian subtitles. Reads the public search page. Titlovi often blocks data-centre addresses, so HolyArrs has to run on a home connection. Serbian in Cyrillic is left out. A season pack is cut down to the episode you asked for. |
 | Podnapisi | movies and shows | none | Starts turned off because the site does not answer now. Turn it on when it does. |
+| NapiProjekt | movies and shows, Polish only | none | Matched by the video file's own hash, so it needs the file on disk. Only the hash is sent, over https. |
+| Napisy24 | movies and shows, Polish only | your user name and password | Matched by the video file's hash and size, so it needs the file on disk. |
+| Assrt | movies and shows, Chinese (some sets also English) | token (in API key) | The free token from your assrt.net user page. Searches by name and season-episode, then picks the file for your language and episode out of the set. At least 3 s between calls by default, since the token allows a set number of calls a minute. |
+| TVsubtitles | shows | none | Reads the site's home page first, for its cookie and its current search page. Always uses https. |
 | Addic7ed (direct) | shows | user name and password | At least 3 s between calls and 100 calls a day by default. Unfinished subtitles are left out. HolyArrs never tries to get past a captcha. |
+| Plugin | movies and shows | none | A site a plugin you installed serves, such as one that writes subtitles from the audio. Its address is `plugin://` and the plugin's id. Everything it makes counts as machine-made (**Written from the audio**). It is made in a Job of its own, so a slow plugin never holds up other searches. Its offers match the video fully, but they show, sort and save at 45. **Downloads per day** caps how many made files it saves. See [Plugins](../dev/plugins.md#subtitle-site-hook). |
 
 The account sites have only been tested against stand-in servers. Run **Test** before your first real search.
 
@@ -138,4 +144,3 @@ Every subtitle route is in `http://your-server:6262/api/v1/openapi.json`, under 
 ## Related
 
 - [Subtitles](subtitles.md)
-- [Held-back features](../run/updates.md#held-back-features)

@@ -7,14 +7,20 @@ const byHand = read('../../routes/library/import-files/+page.svelte');
 const library = read('../../routes/library/+page.svelte');
 
 describe('Import a library while the parts are being sent', () => {
-	it('asks before the tab closes or the person moves to another page, and says to keep it open', () => {
-		expect(page).toMatch(/<svelte:window onbeforeunload=\{\(e\) => \{ if \(adopting\) e\.preventDefault\(\); \}\}[^\n]*\/>/);
-		expect(page).toMatch(/beforeNavigate\(\(nav\) => \{[\s\S]*?confirm\(t\('library\.import\.leaveAsk'\)\)[\s\S]*?nav\.cancel\(\)/);
-		expect(page).toContain("t('library.import.keepOpen')");
+	it('asks before the tab closes or the person moves to another page only while parts are still being handed over, and then says it may close (#712)', () => {
+		expect(page).toMatch(/<svelte:window onbeforeunload=\{\(e\) => \{ if \(adopting && !handed\) e\.preventDefault\(\); \}\}[^\n]*\/>/);
+		expect(page).toMatch(/beforeNavigate\(\(nav\) => \{\n\t\tif \(!adopting \|\| handed \|\| nav\.willUnload\) return;[\s\S]*?confirm\(t\(importKey\('leaveAsk', flat\)\)\)[\s\S]*?nav\.cancel\(\)/);
+		expect(page).toContain("t(handed ? 'library.import.closeOk' : 'library.import.keepOpen')");
+		// Told once the sending ends with a part on the server.
+		expect(page).toContain('() => (handed = true)');
+	});
+	it('follows an import the server is still running when the page opens again (#712)', () => {
+		expect(page).toContain('if (note !== undefined && jobs.some((j) => j && !finished(j))) void watchHanded(was, jobs);');
+		expect(page).toMatch(/async function watchHanded[\s\S]*?while \(!gone && jobs\.some\(\(j\) => j && !finished\(j\)\)\)/);
 	});
 	it('notes an import cut short and says where it stopped on the way back', () => {
 		expect(page).toContain("noteCut({ lf, total: picks.length, jobs: [], why: 'closed' })");
-		expect(page).toContain('t(cut.key,');
+		expect(page).toContain('t(importKey(cut.key, cutFlat),');
 	});
 	it('holds the folder list and the Follow box still while adopting', () => {
 		expect(page).toMatch(/class="checkbar"[^>]*inert=\{adopting\}/);
@@ -88,7 +94,7 @@ describe('Import files by hand', () => {
 		expect(byHand).toMatch(/\{#if done\?\.outcome !== 'placed'\}\{#if why\}/);
 	});
 	it('says where the files go before the import', () => {
-		expect(byHand).toContain("tr('library.byHand.wherePlaced')");
+		expect(byHand).toContain("tr(mode === 'move' ? 'library.byHand.wherePlacedMove' : 'library.byHand.wherePlaced')");
 	});
 });
 
@@ -113,8 +119,8 @@ describe('Paths in right-to-left sentences', () => {
 		// The marks are written as escapes, never as letters nobody can see.
 		expect(iso).toContain('String.fromCharCode(0x2066, 0x2069)');
 		expect(iso).not.toMatch(new RegExp('[' + String.fromCharCode(0x2066, 0x2069) + ']'));
-		expect(page).toContain("<Isolated text={t('library.import.foldersPart'");
-		expect(page).toContain("<Isolated text={t(plan.folders.length === 1 ? 'library.import.foldersInOne'");
+		expect(page).toContain("<Isolated text={t(importKey('foldersPart'");
+		expect(page).toContain("<Isolated text={t(importKey(plan.folders.length === 1 ? 'foldersInOne'");
 		expect(page).toContain("<Isolated text={t('library.import.stopped'");
 		expect(page).toContain("<Isolated text={t('library.import.lookUpFor'");
 		expect(byHand).toContain("<Isolated text={tr(files.length === 1 ? 'library.byHand.filesInOne'");
@@ -143,7 +149,7 @@ describe('An import in two tabs, and a sign-in that ends in another tab', () => 
 		expect(page).toContain('onpagehide={() => { if (adopting && track) noteCut(track, false); }}');
 	});
 	it('names the ended sign-in as the cause when the page goes away with it', () => {
-		expect(page).toMatch(/onDestroy\(\(\) => \{\n\t\tgone = true;\n[^\n]*\n\t\tif \(adopting && session\.s\.state !== 'signed_in'\) signedOut\(\);/);
+		expect(page).toMatch(/onDestroy\(\(\) => \{\n\t\tgone = true;\n[^\n]*\n\t\tif \(adopting && !handed && session\.s\.state !== 'signed_in'\) signedOut\(\);/);
 	});
 });
 
@@ -273,7 +279,7 @@ describe('A scan that is being watched', () => {
 
 describe('A part whose Follow step failed after its folders went in', () => {
 	it('keeps its results and still shows what went wrong as the page error', () => {
-		expect(page).toMatch(/const \{ res, fail \} = partEnd\(end, \(m\) => serverWords\(m\) \|\| t\('library\.import\.adoptUnfinished'\)\);\n\t\t\t\t\tif \(fail && !partFail\) partFail = fail;\n\t\t\t\t\treturn res;/);
+		expect(page).toMatch(/const \{ res, fail \} = partEnd\(end, \(m\) => serverWords\(m\) \|\| t\('library\.import\.adoptUnfinished'\)\);\n\t\t\t\t\t\tif \(fail && !partFail\) partFail = fail;\n\t\t\t\t\t\treturn res;/);
 		expect(page).not.toContain("if (end.State !== 'done' && !res) throw");
 		expect(page).toMatch(/results = \[\.\.\.all\][^\n]*\n\t\t\terror = partFail;/);
 	});
@@ -284,8 +290,8 @@ describe('The Ukrainian import wording', () => {
 		const uk = JSON.parse(read('../core/i18n/messages/uk/library.json'));
 		expect(uk['library.import.foldersPart'].startsWith('Тек у {path}: {total}.')).toBe(true);
 		const keys = ['foldersPart', 'leftHint', 'leaveAsk', 'interrupted', 'interruptedLeft', 'interruptedSignedOut', 'askScanRestOne', 'askScanRestMany', 'lookFailSome', 'lookFailAll'].map((k) => `library.import.${k}`);
-		for (const k of [...keys, 'library.byHand.wherePlaced']) expect(uk[k].toLowerCase(), k).not.toMatch(/папк|папок/);
-		expect(uk['library.byHand.wherePlaced']).toContain('у теку його тайтлу в Бібліотеці');
+		for (const k of [...keys, 'library.byHand.wherePlaced', 'library.byHand.wherePlacedMove']) expect(uk[k].toLowerCase(), k).not.toMatch(/папк|папок/);
+		expect(uk['library.byHand.wherePlaced']).toContain('у теку його назви в бібліотеці');
 	});
 	it('says тека in the server lines the import shows too', () => {
 		const srv = JSON.parse(read('../core/i18n/messages/uk/server-lines.json'));
@@ -294,5 +300,11 @@ describe('The Ukrainian import wording', () => {
 		expect(srv['server.library.is-already-in-the-library-in']).toContain('в іншій теці');
 		expect(srv['server.library.the-server-holyarrs-gets-details-from']).toContain('деякі теки не вдалося перевірити');
 		expect(srv['server.library.the-server-holyarrs-gets-details-from-2']).toContain('щоб прийняти цю теку');
+	});
+});
+
+describe('Import files by hand from the Library (#692)', () => {
+	it('sits in the Library + menu next to Import from a folder, for people who manage the library', () => {
+		expect(library).toMatch(/canManage \? \(\[\{ label: tr\('library\.page\.importFromFolder'\)[^\n]*\{ label: tr\('library\.byHand\.title'\), icon: 'folderMove', href: to\('\/library\/import-files'\) \}/);
 	});
 });

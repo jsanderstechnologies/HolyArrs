@@ -67,11 +67,25 @@ A rename changes file names only. Folders keep their names. The preview says why
 
 You should see the movie gone from **Library**. Its history stays. Downloads still running for it stay in the Downloader. Remove them on [Movie downloads](downloads.md#remove-a-download).
 
+## Delete one file
+
+To delete a single copy and keep the movie:
+
+1. Open the movie and go to its **Library** tab.
+2. On the file's card, open the **...** menu and press **Delete file**.
+3. Confirm.
+
+The file and the subtitles beside it move to `.holyarrs-replaced`, so **Recently deleted** can restore them until the holding days run out. The movie and its other files stay, and the movie wants a copy again. With **Stop looking for deleted movies** on, its **Keep up to date** turns off instead.
+
+**Delete file** is not offered for a file in a look-only Library folder, a protected copy, a file HolyArrs only found, or a file that is missing.
+
 ## Choices
 
 ### Missing files
 
-Once a day HolyArrs checks the Library on disk. A file that disappeared is marked missing, and one that comes back is marked present.
+Once a day HolyArrs checks the Library on disk. A file that disappeared is marked missing, and one that comes back is marked present. HolyArrs does not download a missing file again by itself. It can still replace it with a better copy while the movie wants one.
+
+To stop that too, turn on **Stop looking for deleted movies** under **Settings > Naming and files**. A movie whose file a rescan finds deleted then gets **Keep up to date** turned off. A movie with more than one Version keeps it while another Version's file is still on disk; only the Version whose file went stops. This is Radarr's "Unmonitor deleted movies". The import from Radarr carries your choice over.
 
 If a whole Library folder is gone, or most of its files vanish at once, HolyArrs warns you and marks nothing missing. This covers a disk that did not mount.
 
@@ -106,6 +120,8 @@ Fix: add it again. If you deleted its files, take them back from `.holyarrs-repl
 | Folders read per library scan | 10 to 100000. A bigger Library shows **Scan the rest**. | 5000 | Scans of a huge Library are slow. |
 | Always leave this much free space (MB) | HolyArrs refuses an import that would leave less, before it writes anything. 100 to 1048576. | 100 | Your disk needs more headroom. |
 | Skip the free-space check | Turns the check off. | Off | Your disk misreports free space. |
+| Stop looking for deleted movies | A movie whose file a rescan finds deleted from disk gets Keep up to date turned off. | Off | You delete movies by hand and never want them back. |
+| Stop looking for deleted episodes | The same for an episode. The show and its other episodes keep theirs. | Off | You delete episodes by hand and never want them back. |
 
 **Movie names**
 

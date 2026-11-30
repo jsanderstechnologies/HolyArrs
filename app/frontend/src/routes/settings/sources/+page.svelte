@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { FromPlugin } from '#lib/plugins/index.ts';
+	import { editForm, withoutEditing } from '#lib/ui/edit-in-place.ts';
 	import { ask } from '#lib/ui/ask.svelte.ts';
 	import { ltr, t } from '#lib/core/i18n/i18n.svelte.ts';
 	import { serverWords } from '#lib/core/i18n/server-words.ts';
@@ -91,6 +93,7 @@
 		form.downloader_id = 0;
 	});
 	const siteNeedsKey = $derived(builtInSites.find((x) => x.id === form.site)?.key ?? false);
+	const siteNeedsUser = $derived(builtInSites.find((x) => x.id === form.site)?.user ?? false);
 
 	function setFormat(v: string) {
 		form.format = v as SourceForm['format'];
@@ -175,8 +178,10 @@
 	{t('settings.sources.builtIn', { sites: ltr(builtInSites.map((x) => x.name).join(', ')), site: t('settings.sources.site'), kind: t('settings.sources.feedKind') })}
 </p>
 
+{#if !editing}<FromPlugin kind="source" taken={sources.map((x) => x.url)} onadded={load} />{/if}
+
 {#if editing}
-	<form class="sc-form" onsubmit={save} aria-label={isNew ? t('settings.sources.add') : t('settings.sources.change', { name: editing.name })}>
+	<form class="sc-form" use:editForm={isNew ? null : editing.id} onsubmit={save} aria-label={isNew ? t('settings.sources.add') : t('settings.sources.change', { name: editing.name })}>
 		<SettingsCard title={isNew ? t('settings.sources.add') : t('settings.sources.change', { name: editing.name })}>
 			<Field id="so-name" label={t('settings.sources.name')} style="margin-top: var(--s-4)">
 				<input id="so-name" class="input" bind:value={form.name} maxlength="80" required />
@@ -209,7 +214,27 @@
 				</span>
 			</Field>
 			{#if form.format === 'site'}
-				{#if siteNeedsKey}
+				{#if siteNeedsUser && isNew}
+					<Field id="so-login" label={t('settings.sources.siteLoginLabel')}>
+						<select id="so-login" class="input" bind:value={form.site_login} data-testid="so-login">
+							<option value="passkey">{t('settings.sources.siteLoginPasskey')}</option>
+							<option value="cookie">{t('settings.sources.siteLoginCookie')}</option>
+						</select>
+					</Field>
+				{/if}
+				{#if siteNeedsUser && form.site_login === 'cookie'}
+					<Field id="so-key" label={t('settings.sources.siteCookieLabel')} hint={t('settings.sources.siteCookieHint')}>
+						<input id="so-key" class="input mono" type="password" bind:value={form.api_key} autocomplete="new-password" spellcheck="false" />
+					</Field>
+					<Field id="so-agent" label={t('settings.sources.siteAgentLabel')} hint={t('settings.sources.siteAgentHint')}>
+						<input id="so-agent" class="input mono" bind:value={form.site_agent} maxlength="500" autocomplete="off" spellcheck="false" />
+					</Field>
+				{:else if siteNeedsUser}
+					<Field id="so-user" label={t('settings.sources.siteUserLabel')} hint={t('settings.sources.siteUserHint')}>
+						<input id="so-user" class="input mono" bind:value={form.site_user} inputmode="numeric" pattern="[0-9]*" autocomplete="off" spellcheck="false" />
+					</Field>
+				{/if}
+				{#if siteNeedsKey && !(siteNeedsUser && form.site_login === 'cookie')}
 					<Field id="so-key" label={t('settings.sources.siteKeyLabel')} hint={t('settings.sources.siteKeyHint')}>
 						<input id="so-key" class="input mono" type="password" bind:value={form.api_key} autocomplete="new-password" spellcheck="false" />
 					</Field>
@@ -255,6 +280,12 @@
 				</Field>
 				{#if sendGone}<p class="notice warn" role="status" data-testid="so-send-gone">{t('settings.sources.sendToGone')}</p>{/if}
 			{/if}
+			<Field id="so-multi" label={t('settings.sources.multiLanguages')} hint={t('settings.sources.multiLanguagesHint')}>
+				<input id="so-multi" class="input mono" bind:value={form.multi_languages} placeholder="fr, en" aria-describedby="so-multi-hint" spellcheck="false" data-testid="so-multi" />
+			</Field>
+			<Field id="so-nolang" label={t('settings.sources.noLanguage')} hint={t('settings.sources.noLanguageHint')}>
+				<input id="so-nolang" class="input mono" bind:value={form.no_language_languages} placeholder="uk" aria-describedby="so-nolang-hint" spellcheck="false" data-testid="so-nolang" />
+			</Field>
 			<details class="more">
 				<summary>{t('settings.sources.limits')}</summary>
 				<div class="two">
@@ -316,8 +347,8 @@
 	{#if error}<LoadError hasData message={error} onretry={load} />{/if}
 	{#if partOff('sources')}<EmptyState compact icon="source" title={t('settings.sources.off')} text={t('settings.sources.offText')} action={{ label: t('settings.sources.openParts'), href: to('/settings/parts') }} />{/if}
 	<ul class="fl">
-		{#each sources as s (s.id)}
-			<li class="dl" data-testid="source" title={t('settings.sources.rowTitle', { url: s.url, priority: s.priority, uses: uses(s) })}>
+		{#each withoutEditing(sources, editing?.id) as s (s.id)}
+			<li class="dl" data-testid="source" data-edit-row={s.id} title={t('settings.sources.rowTitle', { url: s.url, priority: s.priority, uses: uses(s) })}>
 				<div class="main">
 					<span class="ic"><Icon name="source" size={20} /></span>
 					<div class="grow">
@@ -331,7 +362,7 @@
 							{#if s.tags?.length} · <span data-testid="source-tags">{t('settings.sources.tagsList', { tags: s.tags.join(', ') })}</span>{/if}
 						</div>
 					</div>
-					<div class="num">{#if s.summary.calls_24h > 0 && s.summary.avg_ms_24h}<span class="numin" title={t('settings.sources.lastAnswer', { ago: s.summary.last_success ? ago(s.summary.last_success) : t('settings.sources.never'), failed: s.summary.failures_24h, calls: s.summary.calls_24h })}><b>{ms(s.summary.avg_ms_24h)}</b><small>{t('settings.sources.avg')}</small></span>{/if}</div>
+					<div class="num">{#if s.summary.calls_24h > 0 && s.summary.avg_ms_24h}<span class="numin" title={t('settings.sources.lastAnswer', { ago: s.summary.last_success ? ago(s.summary.last_success) : t('settings.sources.never'), failed: s.summary.failures_24h, calls: s.summary.calls_24h })}><b>{ms(s.summary.avg_ms_24h)}</b><small>{t('settings.sources.avg')}</small></span>{/if}<span class="numin" data-testid="source-picked" title={t('settings.sources.pickedTitle', { n: s.summary.grabs_30d ?? 0, pick: s.summary.last_grab ? ago(s.summary.last_grab) : t('settings.sources.never'), result: s.summary.last_result ? ago(s.summary.last_result) : t('settings.sources.never') })}><b>{s.summary.grabs_30d ?? 0}</b><small>{t('settings.sources.picked')}</small></span></div>
 					{#if healthTone(s.health) === 'ok'}<span class="st"><span class="sr-only" data-testid="source-state">{healthWord(s.health)}</span></span>{:else}<span class="st {healthTone(s.health)}"><i></i><span data-testid="source-state">{healthWord(s.health)}</span></span>{/if}
 					<div class="acts">
 						<Button variant="secondary" size="sm" type="button" disabled={testing === s.id} aria-busy={testing === s.id} onclick={() => test(s)}>{t('settings.sources.test')}</Button>
@@ -342,7 +373,7 @@
 							{#if s.state === 'paused'}<Button variant="secondary" size="sm" type="button" disabled={testing === s.id} aria-busy={testing === s.id} onclick={() => test(s, 'try')} data-testid="source-try">{t('settings.sources.tryNow')}</Button>{/if}
 						{/if}
 						<Button variant="secondary" size="sm" href={to(`/settings/sources/${s.id}`)}>{t('settings.sources.health')}</Button>
-						<Button variant="secondary" size="sm" type="button" onclick={() => startChange(s)}>{t('settings.sources.changeButton')}</Button>
+						<Button variant="secondary" size="sm" type="button" data-edit-change onclick={() => startChange(s)}>{t('settings.sources.changeButton')}</Button>
 						<Button variant="secondary" size="sm" type="button" onclick={() => remove(s)} aria-label={t('settings.sources.removeName', { name: s.name })}>{t('settings.sources.remove')}</Button>
 					</div>
 				</div>
@@ -440,7 +471,7 @@
 	.name { font: 600 15px/1.3 var(--font-ui); letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.sub { margin-top: 3px; color: var(--text-muted); font: 400 13px/1.3 var(--font-ui); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.facts { margin-top: 2px; color: var(--text-muted); font: 400 12px/1.35 var(--font-ui); }
-	.num { display: flex; justify-content: flex-end; min-width: 72px; }
+	.num { display: flex; justify-content: flex-end; gap: 12px; min-width: 72px; }
 	.numin { display: flex; align-items: baseline; gap: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 	.num b { font: 600 15px/1 var(--font-ui); } .num small { color: var(--text-muted); font: 400 12px/1 var(--font-ui); }
 	.st { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font: 500 12px/1 var(--font-ui); white-space: nowrap; }

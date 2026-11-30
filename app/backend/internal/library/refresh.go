@@ -65,9 +65,15 @@ func (s *Service) RefreshTitle(ctx context.Context, titleID int64, by domain.Act
 	if errors.Is(err, metadata.ErrNotFound) {
 		out.Dropped = true
 		first := t.DroppedAt == nil
+		// The lookup came back "not found": no details were fetched, so
+		// the fetch time is left as it was. Writing it here marked the
+		// movie fetched while it still had no artwork, and kept it out of
+		// the "never fetched" rule for good, so only a delete and re-add
+		// brought the poster back. Left nil, the next scheduled refresh
+		// picks it up again.
 		err := s.Store.Write(ctx, func(tx *sql.Tx) error {
-			_, err := tx.Exec("UPDATE titles SET dropped_at = COALESCE(dropped_at, ?), refreshed_at = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-				database.FormatTime(now), database.FormatTime(now), database.FormatTime(now), ActorText(by), titleID)
+			_, err := tx.Exec("UPDATE titles SET dropped_at = COALESCE(dropped_at, ?), updated_at = ?, updated_by = ? WHERE id = ?",
+				database.FormatTime(now), database.FormatTime(now), ActorText(by), titleID)
 			return err
 		})
 		if err == nil && first {
@@ -200,18 +206,42 @@ func (s *Service) CachePoster(ctx context.Context, titleID int64, poster string,
 	if s.Artwork == nil || poster == "" {
 		return
 	}
-	name, err := s.Artwork.Fetch(ctx, strings.Replace(poster, "/w500/", "/w342/", 1))
+	src := strings.Replace(poster, "/w500/", "/w342/", 1)
+	name, err := s.Artwork.Fetch(ctx, src)
 	if err != nil {
 		log.Printf("library: poster for title %d: %v", titleID, err)
 		return
 	}
 	art := `["poster:` + name + `"]`
+	// The public address goes to outside services (a Discord thumbnail);
+	// only an https one is kept.
+	public := ""
+	if strings.HasPrefix(src, "https://") {
+		public = src
+	}
+	changed := false
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec("UPDATE titles SET artwork = ?, updated_at = ?, updated_by = ? WHERE id = ? AND artwork != ?",
-			art, database.FormatTime(s.now()), ActorText(by), titleID, art)
+		// A title that had a poster and gets another one changed its cover
+		// art; the first poster of a new title is part of adding it.
+		var old string
+		if err := tx.QueryRow("SELECT artwork FROM titles WHERE id = ?", titleID).Scan(&old); err != nil {
+			return err
+		}
+		res, err := tx.Exec("UPDATE titles SET artwork = ?, poster_url = ?, updated_at = ?, updated_by = ? WHERE id = ? AND (artwork != ? OR poster_url != ?)",
+			art, public, database.FormatTime(s.now()), ActorText(by), titleID, art, public)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		changed = n > 0 && old != art && strings.Contains(old, "poster:")
 		return err
 	})
 	if err != nil {
 		log.Printf("library: poster for title %d: %v", titleID, err)
+		return
+	}
+	if changed {
+		s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventArtworkChanged, TitleID: &titleID, GroupKey: GroupKey(titleID),
+			Summary: "New cover art", Data: map[string]any{"artwork": name}})
 	}
 }

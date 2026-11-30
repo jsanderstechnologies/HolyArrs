@@ -7,7 +7,8 @@ import { axe as scan } from '../helpers/axe.ts';
 
 // Subtitles (4.16): the owner sets English and Spanish as the default
 // languages, reads what the Pass mark means, adds the lab's fake Subtitle
-// site (and one that needs an account, which waits for its key), sees every
+// site (and one that needs an account, which waits for its key, and a
+// plugin's site at plugin://), sees every
 // movie missing Spanish and searches them all, then on a movie page picks
 // the movie's own languages, chooses a subtitle by hand, fixes its timing
 // and turns one down; an episode gets its own languages from the show page.
@@ -29,6 +30,11 @@ async function fresh(browser: Browser, width = 1280) {
 }
 
 const axe = (p: Page, where: string, include?: string) => scan(p, where, { include, waitAll: true });
+// Opens More options and every card's advanced part.
+async function openAll(p: Page) {
+	await p.getByTestId('more-options').evaluate((d) => ((d as HTMLDetailsElement).open = true));
+	await openAdvanced(p);
+}
 async function adopt(folderLabel: string, name: string, button: string, doneText: string) {
 	await page.goto('/library/import');
 	const lf = page.getByLabel('Library folder');
@@ -61,7 +67,7 @@ test('Settings > Subtitles: English and Spanish become the default languages; th
 	await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Subtitles' }).click();
 	await expect(page.getByRole('heading', { level: 1, name: 'Subtitles' })).toBeVisible();
 	const editor = page.getByTestId('wish-editor').first();
-	await expect(editor).toContainText('No languages: no subtitles are looked for.');
+	await expect(editor).toContainText('No languages yet. Add one to get subtitles.');
 	await page.getByRole('button', { name: 'Add a language' }).click();
 	await page.getByRole('button', { name: 'Add a language' }).click();
 	await expect(editor.getByTestId('wish-row')).toHaveCount(2);
@@ -116,6 +122,23 @@ test('Subtitle sites: the lab site is added and tested; a site that needs your a
 	await expect(acct.getByTestId('subtitle-site-state')).toHaveText('Paused');
 	await expect(acct.getByTestId('subtitle-site-text')).toContainText('Paused by you');
 	await acct.getByRole('button', { name: /^Remove / }).click();
+	await page.getByTestId('ask-yes').click();
+	await expect(page.getByTestId('subtitle-site')).toHaveCount(1);
+
+	// A plugin's site: its address is plugin:// and the plugin's id, and its machine-made switch starts on.
+	await page.getByRole('button', { name: 'Add a Subtitle site' }).click();
+	await page.getByRole('radio', { name: /^Plugin \(/ }).check();
+	const address = page.getByRole('textbox', { name: 'Address' });
+	await expect(address).toHaveValue('plugin://');
+	await expect(page.getByTestId('site-machine-made')).toBeChecked();
+	await address.fill('https://whisper.example');
+	await page.locator('form[aria-labelledby="h-site-form"]').getByRole('button', { name: 'Save', exact: true }).click();
+	await expect(page.getByRole('alert')).toContainText('plugin://');
+	await address.fill('plugin://whisper-subtitles');
+	await page.locator('form[aria-labelledby="h-site-form"]').getByRole('button', { name: 'Save', exact: true }).click();
+	const plugin = page.getByTestId('subtitle-site').filter({ hasText: 'plugin://whisper-subtitles' });
+	await expect(plugin).toBeVisible();
+	await plugin.getByRole('button', { name: /^Remove / }).click();
 	await page.getByTestId('ask-yes').click();
 	await expect(page.getByTestId('subtitle-site')).toHaveCount(1);
 });
@@ -220,6 +243,34 @@ test('Movie page: its own languages, every result with score and reasons, Choose
 	await expect(page.getByRole('main')).toContainText(/Turned down .*\.fr\.srt from Lab subtitle site/);
 });
 
+test('Cleanup: English gets its own steps, the other languages keep theirs; Clean again on a subtitle and a title', async () => {
+	await page.goto('/settings/subtitles');
+	await openAll(page);
+	const card = page.locator('#clean-subs');
+	await expect(card.getByLabel('Steps for')).toHaveValue('*');
+	await expect(card.getByLabel('Remove ad and credit lines')).toBeChecked();
+	await expect(card.getByLabel('Remove hearing-impaired text')).not.toBeChecked();
+	await card.getByLabel('Steps for').selectOption('en');
+	await card.getByLabel('Remove hearing-impaired text').check();
+	await page.getByTestId('savebar').getByRole('button', { name: 'Save' }).click();
+	await expect(page.getByText('Subtitle settings saved')).toBeVisible();
+	await page.reload();
+	await openAll(page);
+	await expect(card.getByLabel('Remove hearing-impaired text')).not.toBeChecked(); // every other language
+	await card.getByLabel('Steps for').selectOption('en');
+	await expect(card.getByLabel('Remove hearing-impaired text')).toBeChecked();
+	await axe(page, 'cleanup settings', '#clean-subs');
+
+	await page.goto('/library');
+	await page.getByRole('link', { name: /Quill Atlas/ }).first().click();
+	const subs = await openSubtitles(page);
+	await expect(subs.getByTestId('subtitle-clean').first()).toHaveAccessibleName(/^Clean the .+ subtitle$/);
+	await subs.getByTestId('subtitle-clean').first().click();
+	await expect(page.getByRole('status').filter({ hasText: /Subtitle cleaned|Nothing to clean/ })).toBeVisible();
+	await subs.getByTestId('subtitle-clean-all').click();
+	await expect(page.getByRole('status').filter({ hasText: /Subtitles cleaned|Nothing to clean/ }).first()).toBeVisible();
+});
+
 test('Show page: the show follows the default languages', async () => {
 	await page.goto('/library?kind=show');
 	await page.getByRole('link', { name: /Fennel Clock/ }).first().click();
@@ -259,6 +310,7 @@ test('the subtitle screens fit a phone and pass the accessibility scan', async (
 		await ph.goto(url);
 		await expect(ph.getByRole('heading', { level: 1 })).toBeVisible();
 		await ph.waitForLoadState('networkidle');
+		if (url === '/settings/subtitles') await openAll(ph); // the Cleanup card's steps and language picker
 		await noSidewaysScroll(ph);
 		await axe(ph, `phone ${url}`);
 	}

@@ -51,6 +51,8 @@ type settings struct {
 	removeFailed         bool
 	failDangerous        bool
 	replaceVanished      bool
+	// downloaderStuck is set per Downloader for one sync (see downloaderStuck).
+	downloaderStuck bool
 	// The dead or crawling torrent rule; zero is off.
 	deadMetadata time.Duration
 	crawlKBps    float64
@@ -91,18 +93,14 @@ func (m *Manager) Check(ctx context.Context, d domain.Downloader) (Health, error
 	}
 	h, err := e.Health(ctx)
 	if err == nil {
-		raw := e
-		if guarded, ok := e.(*guardedEngine); ok {
-			raw = guarded.Engine
-		}
-		raw = unwrapReadOnly(raw)
 		// Only SABnzbd: qBittorrent makes a missing category on the first add.
-		if s, ok := raw.(*Sabnzbd); ok {
+		// One the import set is made here, as the old apps' client had it.
+		if s, ok := rawEngine(e).(*Sabnzbd); ok {
 			for _, c := range d.Categories() {
 				if c == "" || c == "*" {
 					continue
 				}
-				if has, cerr := s.HasCategory(ctx, c); cerr == nil && !has {
+				if has, cerr := s.HasCategory(ctx, c); cerr == nil && !has && !madeImported(ctx, s, d, c) {
 					err = fmt.Errorf("%w (%s)", ErrNoCategory, c)
 					break
 				}
@@ -267,6 +265,7 @@ func (m *Manager) sleep(ctx context.Context, d time.Duration) error {
 // breaker held back never reached the Downloader, so it adds nothing: a short
 // restart must not grow into a long rest.
 func (m *Manager) downloaderFailed(ctx context.Context, d domain.Downloader, cause error) {
+	m.markDown(d.ID)
 	if errors.Is(cause, outbound.ErrSuppressed) {
 		return
 	}

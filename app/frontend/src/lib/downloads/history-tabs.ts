@@ -61,7 +61,7 @@ export const historyTabs: HistoryTab[] = [
 			{ key: 'downloads', get label() { return say('downloads.ht.problems.downloads.label'); }, get hint() { return say('downloads.ht.problems.downloads.hint'); }, kinds: ['download_failed', 'download_vanished', 'download_not_removed', 'download_not_moved'] },
 			{ key: 'imports', get label() { return say('downloads.ht.problems.imports.label'); }, get hint() { return say('downloads.ht.problems.imports.hint'); }, kinds: ['import_failed', 'import_rejected', 'file_hold_failed', 'free_space_low'] },
 			{ key: 'decide', get label() { return say('downloads.ht.problems.decide.label'); }, get hint() { return say('downloads.ht.problems.decide.hint'); }, kinds: ['needs_decision', 'stopped_looking'] },
-			{ key: 'health', get label() { return say('downloads.ht.problems.health.label'); }, get hint() { return say('downloads.ht.problems.health.hint'); }, kinds: ['health_broken', 'library_folder_*', 'file_missing', 'search_failed', 'alert_failed', 'media_server_failed'] },
+			{ key: 'health', get label() { return say('downloads.ht.problems.health.label'); }, get hint() { return say('downloads.ht.problems.health.hint'); }, kinds: ['health_broken', 'library_folder_*', 'file_missing', 'search_failed', 'alert_failed', 'media_server_failed', 'subtitle_site_paused', 'subtitle_failed', 'subtitle_translate_failed'] },
 			{ key: 'ai', get label() { return say('downloads.ht.problems.ai.label'); }, get hint() { return say('downloads.ht.problems.ai.hint'); }, kinds: ['ai_action_failed'] }
 		]
 	},
@@ -74,11 +74,11 @@ export const historyTabs: HistoryTab[] = [
 			{ key: 'added', get label() { return say('downloads.ht.changes.added.label'); }, get hint() { return say('downloads.ht.changes.added.hint'); }, kinds: ['title_added', 'list_synced', 'version_changed', 'gate_opened'] },
 			{ key: 'downloads', get label() { return say('downloads.ht.changes.downloads.label'); }, get hint() { return say('downloads.ht.changes.downloads.hint'); }, kinds: download },
 			{ key: 'renamed', get label() { return say('downloads.ht.changes.renamed.label'); }, get hint() { return say('downloads.ht.changes.renamed.hint'); }, kinds: ['renamed', 'rename_planned'] },
-			{ key: 'deleted', get label() { return say('downloads.ht.changes.deleted.label'); }, get hint() { return say('downloads.ht.changes.deleted.hint'); }, kinds: ['title_removed', 'episodes_removed', 'file_held', 'holding_cleaned'] },
+			{ key: 'deleted', get label() { return say('downloads.ht.changes.deleted.label'); }, get hint() { return say('downloads.ht.changes.deleted.hint'); }, kinds: ['title_removed', 'episodes_removed', 'movie_file_removed', 'file_held', 'holding_cleaned'] },
 			{ key: 'subtitles', get label() { return say('downloads.ht.changes.subtitles.label'); }, get hint() { return say('downloads.ht.changes.subtitles.hint'); }, kinds: ['subtitle_*'] },
 			{ key: 'asks', get label() { return say('downloads.ht.changes.asks.label'); }, get hint() { return say('downloads.ht.changes.asks.hint'); }, kinds: ['ask_*', 'ai_ask_*'] },
 			{ key: 'reports', get label() { return say('downloads.ht.changes.reports.label'); }, get hint() { return say('downloads.ht.changes.reports.hint'); }, kinds: ['report_*'] },
-			{ key: 'system', get label() { return say('downloads.ht.changes.system.label'); }, get hint() { return say('downloads.ht.changes.system.hint'); }, kinds: ['sign*', 'api_key_*', 'settings_changed', 'secrets_imported', 'account_changed', 'backup_used', 'health_recovered'] }
+			{ key: 'system', get label() { return say('downloads.ht.changes.system.label'); }, get hint() { return say('downloads.ht.changes.system.hint'); }, kinds: ['sign*', 'api_key_*', 'settings_changed', 'secrets_imported', 'account_changed', 'backup_used', 'file_saved', 'health_recovered'] }
 		]
 	},
 	{

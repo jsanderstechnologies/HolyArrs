@@ -44,5 +44,10 @@
     "4k"
   ],
   "CategoryAfterImport": "",
-  "OwnOnly": false
+  "AfterImportPerType": false,
+  "CategoryAfterImportMovies": "",
+  "CategoryAfterImportShows": "",
+  "CategoryAfterImportMusic": "",
+  "OwnOnly": false,
+  "CategoriesImported": null
 }

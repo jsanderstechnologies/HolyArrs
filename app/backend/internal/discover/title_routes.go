@@ -16,6 +16,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediaservers"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/requests"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/shows"
@@ -70,7 +71,7 @@ func (h *TitleHandlers) addTitle(w http.ResponseWriter, r *http.Request) {
 		library.AddOptions
 		Follow *bool `json:"follow"` // put it on the adder's calendar (default true)
 	}
-	sent, ok := webserver.DecodeKeys(w, r, &body, `send {"id": "tmdb:<number>"} with optional library_folder_id, pick_rules_id, keep_up_to_date, release_gate, gate_delay_days, search_on_add, more_versions, follow`)
+	sent, ok := webserver.DecodeKeys(w, r, &body, `send {"id": "tmdb:<number>"} with optional library_folder_id, pick_rules_id, keep_up_to_date, release_gate, gate_delay_days, search_on_add, more_versions, tags, follow`)
 	if !ok {
 		return
 	}
@@ -108,9 +109,12 @@ func (h *TitleHandlers) addTitle(w http.ResponseWriter, r *http.Request) {
 		webserver.Internal(w, "api", err)
 		return
 	}
+	// Live events go to every open page, so they carry the canonical English
+	// view; only this caller's answer is localized.
 	if h.Live {
 		h.PublishTitleView(v)
 	}
+	FillTitleView(r, h.Metadata, &v, t.TrustedTMDB())
 	webserver.WriteJSON(w, http.StatusCreated, map[string]any{"title": v, "job_id": jobID})
 }
 
@@ -124,6 +128,8 @@ func (h *TitleHandlers) getTitle(w http.ResponseWriter, r *http.Request) {
 		webserver.Internal(w, "api", err)
 		return
 	}
+	FillTitleView(r, h.Metadata, &v, t.TrustedTMDB())
+	webserver.CacheHeaders(w, "", false)
 	webserver.WriteJSON(w, http.StatusOK, v)
 }
 
@@ -136,7 +142,7 @@ func (h *TitleHandlers) editTitle(w http.ResponseWriter, r *http.Request) {
 		library.TitleChange
 		DetailsSource *string `json:"details_source"`
 	}
-	if !webserver.Decode(w, r, &c, "send any of keep_up_to_date, pick_rules_id, library_folder_id; for movies release_gate, gate_delay_days; for shows episode_order, episode_group_id, new_seasons, details_source") {
+	if !webserver.Decode(w, r, &c, "send any of keep_up_to_date, pick_rules_id, library_folder_id, tags; for movies release_gate, gate_delay_days; for shows episode_order, episode_group_id, new_seasons, season_choice, details_source") {
 		return
 	}
 	dry := r.URL.Query().Get("dry_run") == "1" || r.URL.Query().Get("dry_run") == "true"
@@ -195,6 +201,7 @@ func (h *TitleHandlers) editTitle(w http.ResponseWriter, r *http.Request) {
 	if !dry && h.Live {
 		h.PublishTitleView(v)
 	}
+	FillTitleView(r, h.Metadata, &v, t.TrustedTMDB())
 	out := map[string]any{"title": v, "changes": res}
 	if regroup {
 		out["rename_suggested"] = renamed
@@ -227,6 +234,8 @@ type LookupView struct {
 	metadata.Movie
 	TitleID  int64 `json:"title_id,omitempty"` // set when already in the Library
 	NeverAdd bool  `json:"never_add"`
+	// OwnedOn names the media servers holding it in a library counted as owned.
+	OwnedOn []string `json:"owned_on,omitempty"`
 	// Ask is the open request for it, if someone asked.
 	Ask *requests.AskBrief `json:"ask,omitempty"`
 	// Ask4K is the open request for a 4K copy, if someone asked.
@@ -266,6 +275,7 @@ func (h *TitleHandlers) lookupTitles(w http.ResponseWriter, r *http.Request) {
 			h.Fail(w, err)
 			return
 		}
+		ms = WithYearMovies(r.Context(), h.Metadata.Search, term, year, ms)
 	}
 	out := []LookupView{}
 	db := h.Store.Read()
@@ -279,6 +289,10 @@ func (h *TitleHandlers) lookupTitles(w http.ResponseWriter, r *http.Request) {
 			v.Hidden = hidden
 			var err error
 			if v.TitleID, err = library.TitleByTMDB(r.Context(), db, id); err != nil {
+				webserver.Internal(w, "api", err)
+				return
+			}
+			if v.OwnedOn, err = mediaservers.OwnedOn(r.Context(), db, "movie", m.IDs); err != nil {
 				webserver.Internal(w, "api", err)
 				return
 			}

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
+	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 )
 
@@ -27,6 +28,9 @@ type LinkServer struct {
 	Name string
 	Kind string
 	URL  string
+	// WebURL is the address people open to watch; empty when unset.
+	// Unlike URL it is meant to be shown.
+	WebURL string
 }
 
 // ServerAccount is one account on a media server.
@@ -46,6 +50,16 @@ type MediaLinks struct {
 	Servers  func(ctx context.Context) ([]LinkServer, error)
 	Accounts func(ctx context.Context, serverID int64) ([]ServerAccount, error)
 	Linked   func()
+	// Forget deletes the saved media servers of one kind (unlink during first-run setup).
+	Forget func(ctx context.Context, kind string) error
+	// Libraries, Make and Unmake let an invite make the new person's account
+	// on a Jellyfin or Emby server: Libraries lists the libraries a
+	// new account can be given, Make makes one (nil libraries: every one)
+	// and returns its id there, Unmake deletes one again. Make answers
+	// ErrMediaNameTaken when the server has that name already.
+	Libraries func(ctx context.Context, serverID int64) ([]AccountLibrary, error)
+	Make      func(ctx context.Context, serverID int64, name, password string, libraries []string) (string, error)
+	Unmake    func(ctx context.Context, serverID int64, id string) error
 }
 
 // SetMediaLinks wires the media servers in; call it before serving.
@@ -56,6 +70,7 @@ func (a *Auth) mediaLinkRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST /api/v1/auth/media-link/{server}", a.myMediaLink)
 	m.HandleFunc("DELETE /api/v1/auth/media-link/{kind}", a.myMediaUnlink)
 	m.HandleFunc("GET /api/v1/users/media-accounts", a.serverAccounts)
+	m.HandleFunc("GET /api/v1/users/invite-media", a.inviteMediaServers)
 	m.HandleFunc("PUT /api/v1/users/{id}/media-link", a.userMediaLink)
 	m.HandleFunc("DELETE /api/v1/users/{id}/media-link/{kind}", a.userMediaUnlink)
 }
@@ -108,9 +123,14 @@ func (a *Auth) myMediaLinks(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "media link", err)
 		return
 	}
-	servers := []mediaServerView{}
+	// web_url is the address people open to watch, so the home page can offer it.
+	type serverView struct {
+		mediaServerView
+		WebURL string `json:"web_url,omitempty"`
+	}
+	servers := []serverView{}
 	for _, m := range ms {
-		servers = append(servers, mediaServerView{m.ID, m.Name, m.Kind})
+		servers = append(servers, serverView{mediaServerView{m.ID, m.Name, m.Kind}, m.WebURL})
 	}
 	links, err := mediaLinksOf(r.Context(), a.s.Read(), who.UserID)
 	if err != nil {
@@ -142,7 +162,7 @@ func (a *Auth) myMediaLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The server took a while: the session must still be there and fresh.
-	cookie, _ := r.Cookie(CookieName)
+	cookie, _ := sessionCookie(r)
 	proof := ssoLinkProof{family: a.currentFamily(r), userID: who.UserID}
 	if cookie != nil && cookie.Value != "" {
 		proof.hash = sum(cookie.Value)
@@ -151,7 +171,7 @@ func (a *Auth) myMediaLink(w http.ResponseWriter, r *http.Request) {
 		if proof.hash == "" || proof.family == "" {
 			return errNotAllowed
 		}
-		if err := a.linkSessionFreshTx(tx, proof); err != nil {
+		if err := a.mediaLinkSessionFreshTx(tx, proof); err != nil {
 			return err
 		}
 		return a.linkMediaTx(ctx, tx, who.UserID, m, got.ID, got.Name)
@@ -275,6 +295,7 @@ func (a *Auth) unlinkMedia(w http.ResponseWriter, r *http.Request, userID int64,
 		return
 	}
 	ctx := r.Context()
+	inSetup := false
 	err := a.s.WriteCore(ctx, func(tx *sql.Tx) error {
 		hash, err := passwordHashOf(ctx, tx, userID)
 		if err != nil {
@@ -294,6 +315,17 @@ func (a *Auth) unlinkMedia(w http.ResponseWriter, r *http.Request, userID int64,
 		if n == 0 {
 			return sql.ErrNoRows
 		}
+		// During first-run setup the link turned this sign-in way on (linkSetupServerTx); unlinking it there turns it off again.
+		inSetup = database.SettingOr(ctx, tx, settingsGroup, settingFirstRunDone, "") != "1"
+		if inSetup {
+			g := signInPrefix + kind
+			if err := database.PutSetting(tx, settingsGroup, g+"_on", "false", domain.System, a.now()); err != nil {
+				return err
+			}
+			if err := database.PutSetting(tx, settingsGroup, g+"_url", "", domain.System, a.now()); err != nil {
+				return err
+			}
+		}
 		_, err = deleteSessionsByMethod(ctx, tx, userID, kind)
 		return err
 	})
@@ -312,12 +344,27 @@ func (a *Auth) unlinkMedia(w http.ResponseWriter, r *http.Request, userID int64,
 		serverError(w, "media unlink", err)
 		return
 	}
+	// During setup the server saved for this link goes too, so linking again starts clean.
+	if inSetup {
+		a.forgetSetupServer(ctx, kind)
+	}
 	a.dropTickets(func(t *ticket) bool { return t.userID == userID && t.method == kind })
 	a.accountEvent(r, userID, "sign_in_unlinked", byName(r)+" unlinked the "+kind+" account of "+a.userName(ctx, userID), map[string]any{"provider": kind})
 	if a.media.Linked != nil {
 		a.media.Linked()
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// forgetSetupServer drops what a first-run link of kind left behind: the
+// media server saved for it and the API key kept for the Media server step.
+func (a *Auth) forgetSetupServer(ctx context.Context, kind string) {
+	a.dropSetupKey(kind)
+	if a.media.Forget != nil {
+		if err := a.media.Forget(ctx, kind); err != nil {
+			log.Printf("accounts: setup unlink %s: forget media server: %v", kind, err)
+		}
+	}
 }
 
 // serverAccounts lists every connected Jellyfin and Emby server with its

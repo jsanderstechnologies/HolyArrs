@@ -15,13 +15,17 @@ const (
 	// PoolTranslate runs subtitle translations, which can take minutes, so
 	// searches, grabs and imports never wait behind one.
 	PoolTranslate Pool = "translate"
+	// PoolMake asks plugin subtitle sites for the subtitles they make, which
+	// can take an hour (transcribing a film), so translations never wait
+	// behind one either.
+	PoolMake Pool = "make"
 )
 
 // DefaultPools are the worker counts the app starts with.
-var DefaultPools = map[Pool]int{PoolCore: 1, PoolIO: 2, PoolHeavy: 1, PoolMigrate: 1, PoolTranslate: 1}
+var DefaultPools = map[Pool]int{PoolCore: 1, PoolIO: 2, PoolHeavy: 1, PoolMigrate: 1, PoolTranslate: 1, PoolMake: 1}
 
 // AllPools lists every pool in start order.
-var AllPools = []Pool{PoolCore, PoolIO, PoolHeavy, PoolMigrate, PoolTranslate}
+var AllPools = []Pool{PoolCore, PoolIO, PoolHeavy, PoolMigrate, PoolTranslate, PoolMake}
 
 // kindPools assigns every Job kind to a pool. A kind not listed runs in
 // the I/O pool; a test in cmd/holyarrs fails for a registered kind that
@@ -31,11 +35,13 @@ var kindPools = map[string]Pool{
 	"health_check":          PoolCore,
 	"check_library_folders": PoolCore,
 	"clean_history":         PoolCore,
+	"clean_releases":        PoolCore,
 	// outside input and output
 	"search_slot":          PoolIO,
 	"search_season":        PoolIO,
 	"search_album":         PoolIO,
 	"search_missing":       PoolIO,
+	"release_check":        PoolIO,
 	"feed_check":           PoolIO,
 	"grab_held":            PoolIO,
 	"grab":                 PoolIO,
@@ -43,6 +49,7 @@ var kindPools = map[string]Pool{
 	"subtitle_missing":     PoolIO,
 	"subtitle_better":      PoolIO,
 	"subtitle_translate":   PoolTranslate,
+	"subtitle_make":        PoolMake,
 	"sync_outside_lists":   PoolIO,
 	"sync_plex_watchlists": PoolIO,
 	"check_bridges":        PoolIO,
@@ -55,6 +62,7 @@ var kindPools = map[string]Pool{
 	"import_download":     PoolHeavy,
 	"scan_title":          PoolHeavy,
 	"rescan_title":        PoolHeavy,
+	"write_id_files":      PoolHeavy,
 	"move_title":          PoolHeavy,
 	"rename_files":        PoolHeavy,
 	"clean_holding":       PoolHeavy,
@@ -64,6 +72,7 @@ var kindPools = map[string]Pool{
 	"migrate_undo":        PoolMigrate,
 	"rescan_library":      PoolHeavy,
 	"subtitle_look":       PoolHeavy,
+	"subtitle_clean":      PoolHeavy,
 	"recheck_pick_rules":  PoolHeavy,
 }
 

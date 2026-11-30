@@ -2,6 +2,7 @@ package mediafiles
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -31,7 +32,7 @@ func rank(rels []ReleaseFacts, vs []Verdict, rules PickRulesBody, packsFirst boo
 		a, b   func(i int) int
 		higher bool
 	}
-	step := func(i int) int { return vs[i].Step.Index }
+	step := func(i int) int { return rankStep(rules, vs[i].Step.Index) }
 	pts := func(i int) int { return vs[i].Points }
 	keys := []key{{"quality", step, step, true}, {"points", pts, pts, true}}
 	if rules.Order == "points_then_quality" {
@@ -45,6 +46,16 @@ func rank(rels []ReleaseFacts, vs []Verdict, rules PickRulesBody, packsFirst boo
 			return 0
 		}
 		keys = append([]key{{"season pack", pack, pack, true}}, keys...)
+	}
+	if rules.Language.WaitDays > 0 {
+		// With a language wait, a wanted language wins over the original.
+		lang := func(i int) int {
+			if vs[i].originalOnly {
+				return 0
+			}
+			return 1
+		}
+		keys = append([]key{{"language", lang, lang, true}}, keys...)
 	}
 	middle := func(i int) int { return -int(vs[i].sizeOff >> 20) }
 	cmp := func(a, b int) (int, string) {
@@ -65,11 +76,24 @@ func rank(rels []ReleaseFacts, vs []Verdict, rules PickRulesBody, packsFirst boo
 			}
 			return 1, "on fix number"
 		}
-		if pref := rules.Protocol.Prefer; pref != "either" && rels[a].Protocol != rels[b].Protocol {
+		if pref := rules.Protocol.Prefer; pref != "either" && rels[a].Protocol != rels[b].Protocol && (rels[a].Protocol == pref || rels[b].Protocol == pref) {
 			if rels[a].Protocol == pref {
 				return -1, "on preferred protocol"
 			}
 			return 1, "on preferred protocol"
+		}
+		// Two packs of equal quality, points and protocol: the one covering
+		// more wanted episodes wins (a multi-season pack over a one-season
+		// pack when both are allowed), so a search for many missing seasons
+		// takes one pack instead of several. SlotIDs hold only the
+		// episodes the pack would fill.
+		if pa.IsShow() && pb.IsShow() && isPack(pa) && isPack(pb) {
+			if x, y := len(vs[a].SlotIDs), len(vs[b].SlotIDs); x != y {
+				if x > y {
+					return -1, fmt.Sprintf("on wanted episodes covered (%d vs %d)", y, x)
+				}
+				return 1, fmt.Sprintf("on wanted episodes covered (%d vs %d)", x, y)
+			}
 		}
 		if c, why := episodeOrder(pa, pb); c != 0 {
 			return c, why
@@ -86,11 +110,13 @@ func rank(rels []ReleaseFacts, vs []Verdict, rules PickRulesBody, packsFirst boo
 			}
 			return 1, "on Source priority"
 		}
-		if x, y := seederBand(rels[a].Seeders), seederBand(rels[b].Seeders); x != y {
+		// The exact count, not its band: 190 seeders beat 60 before size or
+		// age decide. A missing count ranks below any known one.
+		if x, y := seederCount(rels[a].Seeders), seederCount(rels[b].Seeders); x != y {
 			if x > y {
-				return -1, "on seeders"
+				return -1, fmt.Sprintf("on seeders (%d vs %d)", max(y, 0), x)
 			}
-			return 1, "on seeders"
+			return 1, fmt.Sprintf("on seeders (%d vs %d)", max(x, 0), y)
 		}
 		if x, y := middle(a), middle(b); x != y {
 			if x > y {
@@ -113,7 +139,20 @@ func rank(rels []ReleaseFacts, vs []Verdict, rules PickRulesBody, packsFirst boo
 			vs[i].add("rank", "first", "rank", fmt.Sprintf("ranked 1 of %d", len(idx)), 0)
 			continue
 		}
-		w := idx[0]
+		// A Release loses only to the best one ahead of it that holds one of
+		// its Slots; one for other episodes is no rival (the pickers take
+		// one per Slot), so with none it stays the best for its own.
+		w := -1
+		for _, j := range idx[:pos] {
+			if shareSlot(vs[j].SlotIDs, vs[i].SlotIDs) {
+				w = j
+				break
+			}
+		}
+		if w < 0 {
+			vs[i].add("rank", "first", "rank", fmt.Sprintf("ranked 1 for what it holds (%d of %d overall)", pos+1, len(idx)), 0)
+			continue
+		}
 		_, why := cmp(w, i)
 		if why == "" {
 			why = "on order found"
@@ -123,12 +162,40 @@ func rank(rels []ReleaseFacts, vs []Verdict, rules PickRulesBody, packsFirst boo
 	}
 }
 
+// shareSlot says two Releases hold a Slot in common. One with no Slots
+// (not matched to any yet) counts as a rival of every other, as before.
+func shareSlot(a, b []int64) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	for _, x := range a {
+		if slices.Contains(b, x) {
+			return true
+		}
+	}
+	return false
+}
+
 // ReachesGoodEnough reports whether a file with this release name meets the
 // rules' Good enough step (and points, when set). It is used when the Pick
 // rules of a Version change.
 func ReachesGoodEnough(releaseName string, rules PickRulesBody) bool {
+	return ReachesGoodEnoughFor(releaseName, Title{}, rules)
+}
+
+// ReachesGoodEnoughFor is ReachesGoodEnough for a file of Title t: language
+// and year tests read t's original language and year (withTitle).
+func ReachesGoodEnoughFor(releaseName string, t Title, rules PickRulesBody) bool {
+	return reachesGoodEnough(releaseName, "", t, rules)
+}
+
+// reachesGoodEnough is ReachesGoodEnoughFor with the group stored on the
+// File (withGroup).
+func reachesGoodEnough(releaseName, group string, t Title, rules PickRulesBody) bool {
 	p := releasename.Parse(releaseName, hintsFor(rules))
-	idx := stepIndex(rules, StepFor(p))
+	withTitle(&p, t)
+	withGroup(&p, group)
+	idx := rankStep(rules, stepIndex(rules, StepFor(p)))
 	if idx < 0 || idx < stepIndex(rules, rules.GoodEnoughAt) {
 		return false
 	}
@@ -146,10 +213,37 @@ func CurrentOf(releaseName string, size int64, importedAt time.Time, rules PickR
 // CurrentOfFile is CurrentOf for a File whose audio languages are known
 // (FileLanguages): language trait tests read them before the name.
 func CurrentOfFile(releaseName string, size int64, importedAt time.Time, audio []string, rules PickRulesBody) Current {
+	return CurrentOfTitleFile(releaseName, size, importedAt, audio, Title{}, rules)
+}
+
+// CurrentOfTitleFile is CurrentOfFile for a File of Title t: language and
+// year tests read t's original language and year (withTitle).
+func CurrentOfTitleFile(releaseName string, size int64, importedAt time.Time, audio []string, t Title, rules PickRulesBody) Current {
+	return currentOfTitleFile(releaseName, "", size, importedAt, audio, t, rules)
+}
+
+// currentOfTitleFile is CurrentOfTitleFile with the group stored on the
+// File (withGroup).
+func currentOfTitleFile(releaseName, group string, size int64, importedAt time.Time, audio []string, t Title, rules PickRulesBody) Current {
 	p := releasename.Parse(releaseName, hintsFor(rules))
 	p.Size = size
 	p.AudioLanguages = audio
+	withTitle(&p, t)
+	withGroup(&p, group)
 	return Current{Step: StepFor(p), Points: sumPoints(p, rules), Group: p.Group.Value, Fix: p.Fix, ImportedAt: importedAt, parse: &p}
+}
+
+// withTitle gives a file's parse its Title's original language and year
+// when the name lacks them, as Judge does for a Release. A file at rest has
+// no Release to take them from, and without the original language an
+// "other than the original" test fits a file that is in it.
+func withTitle(p *releasename.Result, t Title) {
+	if p.OriginalLanguage == "" && t.OriginalLanguage != nil {
+		p.OriginalLanguage = *t.OriginalLanguage
+	}
+	if p.TitleYear == 0 && t.Year != nil {
+		p.TitleYear = *t.Year
+	}
 }
 
 // currentWithTitle scores the current file again with what the Release's
@@ -185,4 +279,12 @@ func StepOf(name string, rules PickRulesBody) (string, int) {
 		return "", -1
 	}
 	return step, stepIndex(rules, step)
+}
+
+// seederCount is a Release's seeder count for ranking, -1 when unknown.
+func seederCount(s *int) int {
+	if s == nil {
+		return -1
+	}
+	return *s
 }

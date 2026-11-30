@@ -16,6 +16,9 @@ import (
 // Transport is the checked way out for fetching a Source's release files: it
 // uses the Source's proxy and asks its network rule about every address.
 func Transport(cfg Config) http.RoundTripper {
+	if id, ok := pluginSource(cfg.URL); ok {
+		return pluginTransport(id)
+	}
 	if cfg.AllowAddr == nil {
 		cfg.AllowAddr = outbound.PublicOnly
 		if cfg.AllowLocal {
@@ -149,11 +152,12 @@ func httpConnect(ctx context.Context, d *net.Dialer, p *url.URL, addr string) (n
 		conn = tc
 	}
 	pass, _ := p.User.Password()
-	if err := outbound.HTTPConnect(ctx, conn, addr, p.User.Username(), pass); err != nil {
+	tc, err := outbound.HTTPConnect(ctx, conn, addr, p.User.Username(), pass)
+	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	return conn, nil
+	return tc, nil
 }
 
 // sameHostRedirect follows a redirect only to the same host, so the key in

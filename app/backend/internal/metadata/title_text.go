@@ -15,11 +15,11 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/startup"
 )
 
-// A title page and Explore show a title's name, synopsis and tagline in the
-// language each person uses the app in. The texts come with the title's
-// details (TMDB translations, one answer for every language) and are kept
-// per title; an empty text shows the English one. The Library record stays
-// English: names, matching and file names never use these.
+// A title page, Explore and the Library list show a title's name, synopsis
+// and tagline in the language each person uses the app in. The texts come
+// with the title's details (TMDB translations, one answer for every
+// language) and are kept per title; an empty text shows the English one.
+// The Library record stays English: matching and file names never use these.
 
 // TitleText is a title's name, synopsis and tagline in one language; an
 // empty field has no text there, and the English one is shown.
@@ -227,6 +227,98 @@ func (t *TMDB) KeptText(ctx context.Context, kind, tmdbID, lang string) (TitleTe
 	return texts[lang], ok
 }
 
+// batchCache reads many cache keys in one query (LookupCache implements it).
+type batchCache interface {
+	GetMany(ctx context.Context, keys []string, now time.Time) (map[string][]byte, error)
+}
+
+// KeptTexts reads many titles' kept texts in lang at once (memory, then a
+// batched Disk read), so a Library list never runs one SQLite query per title.
+// Only titles with non-empty text in lang appear in the returned map.
+func (t *TMDB) KeptTexts(ctx context.Context, refs [][2]string, lang string) map[[2]string]TitleText {
+	if lang == "" || lang == "en" || len(refs) == 0 {
+		return nil
+	}
+	out := make(map[[2]string]TitleText)
+	seen := make(map[[2]string]struct{}, len(refs))
+	var missing [][2]string
+	t.mu.Lock()
+	for _, ref := range refs {
+		if ref[0] == "" || ref[1] == "" {
+			continue
+		}
+		if _, dup := seen[ref]; dup {
+			continue
+		}
+		seen[ref] = struct{}{}
+		if texts, ok := t.texts[ref[0]+"|"+ref[1]]; ok {
+			if x := texts[lang]; x != (TitleText{}) {
+				out[ref] = x
+			}
+			continue
+		}
+		missing = append(missing, ref)
+	}
+	t.mu.Unlock()
+	if len(missing) == 0 || t.Disk == nil {
+		return out
+	}
+	now := time.Now()
+	loaded := make(map[string]map[string]TitleText)
+	if bc, ok := t.Disk.(batchCache); ok {
+		keys := make([]string, len(missing))
+		byKey := make(map[string][2]string, len(missing))
+		for i, ref := range missing {
+			k := textKey(ref[0], ref[1])
+			keys[i] = k
+			byKey[k] = ref
+		}
+		if rows, err := bc.GetMany(ctx, keys, now); err == nil {
+			for k, b := range rows {
+				var texts map[string]TitleText
+				if json.Unmarshal(b, &texts) != nil {
+					continue
+				}
+				ref := byKey[k]
+				loaded[ref[0]+"|"+ref[1]] = texts
+				if x := texts[lang]; x != (TitleText{}) {
+					out[ref] = x
+				}
+			}
+		}
+	} else {
+		for _, ref := range missing {
+			b, found, err := t.Disk.Get(ctx, textKey(ref[0], ref[1]), now)
+			var texts map[string]TitleText
+			if err == nil && found && json.Unmarshal(b, &texts) == nil {
+				loaded[ref[0]+"|"+ref[1]] = texts
+				if x := texts[lang]; x != (TitleText{}) {
+					out[ref] = x
+				}
+			}
+		}
+	}
+	if len(loaded) > 0 {
+		t.rememberTextsMany(loaded)
+	}
+	return out
+}
+
+func (t *TMDB) rememberTextsMany(entries map[string]map[string]TitleText) {
+	capLimit := startup.LowMemoryPick(maxCache, 200)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.texts == nil {
+		t.texts = map[string]map[string]TitleText{}
+	}
+	for k, texts := range entries {
+		if _, exists := t.texts[k]; !exists && len(t.texts) >= capLimit {
+			break
+		}
+		t.texts[k] = texts
+	}
+}
+
 // SeasonText is one season's episode names and synopses in an app language,
 // by episode number (only episodes with text). English asks nothing.
 func (t *TMDB) SeasonText(ctx context.Context, tmdbID string, season int, lang string) (map[int]TitleText, error) {
@@ -263,6 +355,11 @@ func (t *TMDB) SeasonText(ctx context.Context, tmdbID string, season int, lang s
 // Texter reads a title's kept text in an app language.
 type Texter interface {
 	KeptText(ctx context.Context, kind, tmdbID, lang string) (TitleText, bool)
+}
+
+// BatchTexter reads many titles' kept texts in one batch.
+type BatchTexter interface {
+	KeptTexts(ctx context.Context, refs [][2]string, lang string) map[[2]string]TitleText
 }
 
 // TexterFor returns the text surface selected for ctx, when the chosen

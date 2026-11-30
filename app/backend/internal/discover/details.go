@@ -14,6 +14,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/parts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediaservers"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/requests"
 	engine "github.com/HolyArrs/holyarrs/app/backend/internal/suggest"
@@ -94,6 +95,9 @@ func (h *Handlers) LibraryJoin(ctx context.Context, it metadata.DiscoverItem, me
 		return v, false, err
 	}
 	v.InLibrary = v.TitleID != 0
+	if v.OwnedOn, err = mediaservers.OwnedOn(ctx, db, it.Kind, map[string]string{"tmdb": it.TMDBID}); err != nil {
+		return v, false, err
+	}
 	if v.Fresh, err = h.CardFresh(ctx, it, v.TitleID); err != nil {
 		return v, false, err
 	}
@@ -347,10 +351,18 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Caching(w, r, "")
 	det := *e.Details
+	// Read again here so details kept before notes existed carry them too.
+	det.ContentNotes = metadata.ContentNotes(det.Keywords)
 	if det.People == nil {
 		det.People = []metadata.DetailPerson{}
 	}
-	detailsText(&det, text)
+	if src, ok := metadata.TitleLogoerFor(r.Context(), h.Metadata); ok && readerLogo(r.Context(), src, &det, kind, id, lang) {
+		kept := *e.Details
+		kept.Logos = det.Logos
+		h.Cache.Put(key, Entry{At: e.At, Details: &kept})
+		metadata.KeepOnDisk(r.Context(), h.Store, key, kept)
+	}
+	detailsText(&det, text, lang)
 	type collectionView struct {
 		ID    string     `json:"id"`
 		Name  string     `json:"name"`
@@ -406,9 +418,10 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 		Similar    []ItemView              `json:"similar"`
 		InLibrary  bool                    `json:"in_library"`
 		TitleID    int64                   `json:"title_id,omitempty"`
+		OwnedOn    []string                `json:"owned_on,omitempty"`
 		Ask        *requests.AskBrief      `json:"ask"`
 		NeverAdd   bool                    `json:"never_add"`
-	}{Details: det, Hidden: hidden, Hides: hides, Quality: quality, Streaming: streaming, Collection: coll, Similar: similar, InLibrary: head.InLibrary, TitleID: head.TitleID, Ask: head.Ask, NeverAdd: never})
+	}{Details: det, Hidden: hidden, Hides: hides, Quality: quality, Streaming: streaming, Collection: coll, Similar: similar, InLibrary: head.InLibrary, TitleID: head.TitleID, OwnedOn: head.OwnedOn, Ask: head.Ask, NeverAdd: never})
 }
 
 // rowCardArt gives a title page row its card pictures and logos from the

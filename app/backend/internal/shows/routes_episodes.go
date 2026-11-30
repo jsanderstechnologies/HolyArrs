@@ -23,6 +23,14 @@ type EpisodeSlot struct {
 	StateLabel string `json:"state_label"`
 	Reason     string `json:"reason,omitempty"`
 	FileID     *int64 `json:"file_id,omitempty"`
+	// GoodEnough is the saved flag that stops the search for a better copy.
+	GoodEnough bool `json:"good_enough"`
+	// KeepUpToDate is this Version's own choice for the episode, absent
+	// when the Slot follows the episode and the Version.
+	KeepUpToDate *bool `json:"keep_up_to_date,omitempty"`
+	// Points and GoodEnoughPoints score the file, asked for with points=1.
+	Points           *int `json:"points,omitempty"`
+	GoodEnoughPoints *int `json:"good_enough_points,omitempty"`
 	// File is the episode's file (path, size, quality, media info), asked for with files=1.
 	File *mediafiles.File `json:"file,omitempty"`
 }
@@ -154,7 +162,9 @@ func (h *EpisodeHandlers) listEpisodes(w http.ResponseWriter, r *http.Request) {
 	}
 	// files=1 adds each episode's file, for the episode details on the title page.
 	files := map[int64]*mediafiles.File{}
-	if r.URL.Query().Get("files") == "1" {
+	// points=1 adds each file's points, for the episode list's Points column.
+	wantFiles, wantPoints := r.URL.Query().Get("files") == "1", r.URL.Query().Get("points") == "1"
+	if wantFiles || wantPoints {
 		fs, err := mediafiles.EpisodeFilesOfTitle(r.Context(), db, t.ID)
 		if err != nil {
 			webserver.Internal(w, "api", err)
@@ -164,12 +174,23 @@ func (h *EpisodeHandlers) listEpisodes(w http.ResponseWriter, r *http.Request) {
 			files[fs[i].ID] = &fs[i]
 		}
 	}
+	score := slotScorer(r.Context(), db, t, vs)
+	listed := map[int64]bool{}
+	for _, it := range its {
+		listed[it.ID] = true
+	}
 	byItem := map[int64][]EpisodeSlot{}
 	now := time.Now()
 	for _, s := range slots {
-		es := EpisodeSlot{ID: s.ID, Version: label[s.VersionID], VersionID: s.VersionID, State: string(s.State), StateLabel: h.StateLabels[s.State], FileID: s.FileID}
+		es := EpisodeSlot{ID: s.ID, Version: label[s.VersionID], VersionID: s.VersionID, State: string(s.State), StateLabel: h.StateLabels[s.State], FileID: s.FileID, GoodEnough: s.GoodEnough, KeepUpToDate: s.KeepUpToDate}
 		if s.FileID != nil {
-			es.File = files[*s.FileID]
+			f := files[*s.FileID]
+			if wantPoints && f != nil && listed[s.ItemID] {
+				es.Points, es.GoodEnoughPoints = score(*f, s.VersionID)
+			}
+			if wantFiles {
+				es.File = f
+			}
 		}
 		if s.LastReason != nil {
 			es.Reason = *s.LastReason
@@ -201,16 +222,29 @@ func (h *EpisodeHandlers) setEpisode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		KeepUpToDate *bool `json:"keep_up_to_date"`
+		KeepUpToDate *bool  `json:"keep_up_to_date"`
+		VersionID    *int64 `json:"version_id"`
 	}
-	if !webserver.Decode(w, r, &body, KeepHelp) {
+	sent, ok := webserver.DecodeKeys(w, r, &body, EpisodeKeepHelp)
+	if !ok {
 		return
 	}
-	if body.KeepUpToDate == nil {
-		webserver.Fail(w, http.StatusBadRequest, KeepHelp)
+	if _, has := sent["keep_up_to_date"]; !has || body.KeepUpToDate == nil && body.VersionID == nil {
+		webserver.Fail(w, http.StatusBadRequest, EpisodeKeepHelp)
 		return
 	}
-	it, err := New(h.Lib).SetEpisode(r.Context(), id, *body.KeepUpToDate, actor(r))
+	var it mediafiles.Item
+	var sl *mediafiles.Slot
+	var ver mediafiles.Version
+	if body.VersionID != nil {
+		// With a Version, the choice is that Version's alone; null follows
+		// the episode and the Version again.
+		var one mediafiles.Slot
+		it, one, ver, err = New(h.Lib).SetEpisodeInVersion(r.Context(), id, *body.VersionID, body.KeepUpToDate, actor(r))
+		sl = &one
+	} else {
+		it, err = New(h.Lib).SetEpisode(r.Context(), id, *body.KeepUpToDate, actor(r))
+	}
 	if errors.Is(err, database.ErrNotFound) {
 		webserver.Fail(w, http.StatusNotFound, "no such episode")
 		return
@@ -219,5 +253,39 @@ func (h *EpisodeHandlers) setEpisode(w http.ResponseWriter, r *http.Request) {
 		h.Fail(w, err)
 		return
 	}
-	webserver.WriteJSON(w, http.StatusOK, EpisodeViewOf(it))
+	v := EpisodeViewOf(it)
+	if sl != nil {
+		v.Slots = append(v.Slots, EpisodeSlot{ID: sl.ID, Version: ver.Label, VersionID: sl.VersionID, State: string(sl.State), StateLabel: h.StateLabels[sl.State], FileID: sl.FileID,
+			GoodEnough: sl.GoodEnough, KeepUpToDate: sl.KeepUpToDate})
+	}
+	webserver.WriteJSON(w, http.StatusOK, v)
+}
+
+// slotScorer scores a file in one of title t's Versions, reading each
+// Version's Pick rules once. A Version whose rules cannot be read scores nil.
+func slotScorer(ctx context.Context, db database.Querier, t mediafiles.Title, vs []mediafiles.Version) func(f mediafiles.File, versionID int64) (*int, *int) {
+	ver := map[int64]mediafiles.Version{}
+	for _, v := range vs {
+		ver[v.ID] = v
+	}
+	rules := map[int64]*mediafiles.PickRulesBody{}
+	return func(f mediafiles.File, versionID int64) (*int, *int) {
+		v, ok := ver[versionID]
+		if !ok {
+			return nil, nil
+		}
+		body, seen := rules[v.PickRulesID]
+		if !seen {
+			var pr mediafiles.PickRules
+			if database.Get(ctx, db, "pick_rules", v.PickRulesID, &pr) == nil {
+				body = &pr.Body
+			}
+			rules[v.PickRulesID] = body
+		}
+		if body == nil {
+			return nil, nil
+		}
+		fp := library.ScoreSlotFile(f, v, t, *body)
+		return &fp.Points, fp.GoodEnoughPoints
+	}
 }

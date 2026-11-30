@@ -2,6 +2,7 @@ package library
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -47,6 +48,8 @@ func (h *OrganiseHandlers) Routes(m *http.ServeMux) {
 	m.HandleFunc("POST /api/v1/library-folders/{id}/scan", h.scanFolder)
 	m.HandleFunc("POST /api/v1/library-folders/{id}/adopt", h.adoptFolders)
 	m.HandleFunc("GET /api/v1/titles/{id}/leftovers", h.listLeftovers)
+	m.HandleFunc("GET /api/v1/titles/{id}/points", h.slotPoints)
+	m.HandleFunc("GET /api/v1/library/unmatched-music", h.listUnmatchedMusic)
 	m.HandleFunc("POST /api/v1/titles/{id}/leftovers/match", h.matchLeftovers)
 	m.HandleFunc("POST /api/v1/titles/{id}/leftovers/unmatch", h.unmatchLeftovers)
 	m.HandleFunc("PUT /api/v1/titles/{id}/leftovers/{fid}", h.dismissLeftover)
@@ -116,11 +119,11 @@ func (h *OrganiseHandlers) deleteTitle(w http.ResponseWriter, r *http.Request) {
 		RemoveScope
 		Apply bool `json:"apply"`
 	}
-	if r.ContentLength != 0 && !webserver.Decode(w, r, &body, `send {"delete_files": false, "never_add": false, "apply": false} to see the plan, then "apply": true; for part of a show add "season": <n> or "episode_ids": [<id>, ...]; for part of an artist "album_id": <id> or "track_ids": [<id>, ...]`) {
+	if r.ContentLength != 0 && !webserver.Decode(w, r, &body, `send {"delete_files": false, "never_add": false, "apply": false} to see the plan, then "apply": true; for part of a show add "season": <n> or "episode_ids": [<id>, ...]; for part of an artist "album_id": <id> or "track_ids": [<id>, ...]; for one file of a movie "file_id": <id>`) {
 		return
 	}
 	if err := body.RemoveScope.Check(); err != nil {
-		webserver.Fail(w, http.StatusBadRequest, "send one of season, episode_ids, album_id or track_ids, not several")
+		webserver.Fail(w, http.StatusBadRequest, "send one of season, episode_ids, album_id, track_ids or file_id, not several")
 		return
 	}
 	if len(body.EpisodeIDs) > 5000 || len(body.TrackIDs) > 5000 {
@@ -129,16 +132,25 @@ func (h *OrganiseHandlers) deleteTitle(w http.ResponseWriter, r *http.Request) {
 	}
 	var p RemovePlan
 	var err error
-	if body.RemoveScope.Whole() {
+	switch {
+	case body.RemoveScope.FileID != nil:
+		// Never-add is for a whole movie; deleting one file ignores it.
+		body.NeverAdd = false
+		p, err = h.Lib.RemoveFileOf(r.Context(), t.ID, *body.RemoveScope.FileID, body.RemoveChoice, body.Apply, webserver.ActorOr(r, database.Actor{Kind: "user", ID: 1}))
+	case body.RemoveScope.Whole():
 		p, err = h.Lib.Remove(r.Context(), t.ID, body.RemoveChoice, body.Apply, webserver.ActorOr(r, database.Actor{Kind: "user", ID: 1}))
-	} else {
+	default:
 		p, err = h.Lib.RemoveEpisodes(r.Context(), t.ID, body.RemoveScope, body.RemoveChoice, body.Apply, webserver.ActorOr(r, database.Actor{Kind: "user", ID: 1}))
 	}
+	var kept ErrFileKept
 	switch {
 	case errors.Is(err, ErrNotShow), errors.Is(err, ErrNeverAddWholeShow), errors.Is(err, ErrNoEpisodesChosen),
 		errors.Is(err, ErrNoSuchEpisode), errors.Is(err, ErrNoSuchSeason), errors.Is(err, ErrNotArtist),
-		errors.Is(err, ErrNeverAddWholeArt), errors.Is(err, ErrNoSuchAlbumHere), errors.Is(err, ErrNoSuchTrack):
+		errors.Is(err, ErrNeverAddWholeArt), errors.Is(err, ErrNoSuchAlbumHere), errors.Is(err, ErrNoSuchTrack),
+		errors.Is(err, ErrNotMovieFile), errors.Is(err, ErrNoSuchFile):
 		webserver.Fail(w, http.StatusBadRequest, err.Error())
+	case errors.As(err, &kept):
+		webserver.WriteJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "plan": p})
 	case errors.Is(err, ErrAlreadyRemoved):
 		webserver.Fail(w, http.StatusConflict, err.Error())
 	case err != nil && p.TitleID != 0:
@@ -278,8 +290,8 @@ func musicExamples(ns mediafiles.NamingSettings) map[string]string {
 // episodeExamples names sample episodes by the show patterns: one episode,
 // a multi-episode file, a daily show and an anime running number.
 func episodeExamples(ns mediafiles.NamingSettings) map[string]string {
-	show := mediafiles.NameFacts{Title: "Copper Valley", Year: 2025, Step: "1080p_web", Group: "HOLYARRS", Audio: "EAC3", Ext: ".mkv"}
-	folder := mediafiles.ShowFolder(ns, show)
+	show := mediafiles.NameFacts{Title: "Copper Valley", Year: 2025, TMDB: "1518204", TVDB: "445566", Step: "1080p_web", Group: "HOLYARRS", Audio: "EAC3", Channels: "5.1", VideoCodec: "h264", Ext: ".mkv"}
+	folder := mediafiles.ShowFolderIn(ns, show)
 	return map[string]string{
 		"show_folder": folder,
 		"episode":     mediafiles.EpisodePath(ns, folder, mediafiles.EpisodeFacts{NameFacts: show, Order: mediafiles.OrderAired, Season: 1, Episodes: []int{2}, Titles: []string{"The Mill"}}),
@@ -293,9 +305,9 @@ func episodeExamples(ns mediafiles.NamingSettings) map[string]string {
 // namingExamples names one sample movie by the settings, so the screen can
 // show what a pattern gives.
 func namingExamples(ns mediafiles.NamingSettings) (file, folder string) {
-	file = mediafiles.FileName(ns, mediafiles.NameFacts{Title: "Dune: Part Two", Year: 2024, Step: "1080p_bluray", Group: "HOLYARRS", TMDB: "693134",
-		IMDB: "tt15239678", Audio: "EAC3", Release: "Dune.Part.Two.2024.1080p.BluRay.x264-HOLYARRS", Ext: ".mkv"})
-	folder = mediafiles.Folder(ns, mediafiles.NameFacts{Title: "Dune: Part Two", Year: 2024, TMDB: "693134", IMDB: "tt15239678"})
+	file = mediafiles.FileName(ns, mediafiles.NameFacts{Title: "Dune: Part Two", Year: 2024, Step: "1080p_bluray", Group: "HOLYARRS", TMDB: "693134", Channels: "7.1", VideoCodec: "x264", Edition: "IMAX",
+		IMDB: "tt15239678", Audio: "EAC3", Release: "Dune.Part.Two.2024.1080p.BluRay.x264-HOLYARRS", FrenchVersion: "VFQ", Ext: ".mkv"})
+	folder = mediafiles.MovieFolder(ns, mediafiles.NameFacts{Title: "Dune: Part Two", Year: 2024, TMDB: "693134", IMDB: "tt15239678", Genre: "Science Fiction"})
 	return file, folder
 }
 
@@ -346,13 +358,27 @@ func (h *OrganiseHandlers) getFileRules(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *OrganiseHandlers) putFileRules(w http.ResponseWriter, r *http.Request) {
-	var fr importer.FileRules
-	if !webserver.Decode(w, r, &fr, `send {"holding_days","min_free_mb","skip_free_space_check"}`) {
+	// Fields left out keep their saved value.
+	fr, err := importer.ReadFileRules(r.Context(), h.Store.Read())
+	if err != nil {
+		webserver.Internal(w, "library", err)
 		return
 	}
-	if err := importer.SaveFileRules(r.Context(), h.Store, fr, webserver.ActorOr(r, database.Actor{Kind: "user", ID: 1})); err != nil {
+	was := fr.IDFiles
+	if !webserver.Decode(w, r, &fr, `send any of {"holding_days","min_free_mb","skip_free_space_check","unkeep_deleted_movies","unkeep_deleted_episodes","id_files"}`) {
+		return
+	}
+	by := webserver.ActorOr(r, database.Actor{Kind: "user", ID: 1})
+	if err := importer.SaveFileRules(r.Context(), h.Store, fr, by); err != nil {
 		webserver.Fail(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// Asking for other ID files writes them for every title now, not only
+	// as each one next changes.
+	if fr.IDFiles != was && fr.IDFiles != IDFilesOff && h.Lib != nil {
+		if _, err := h.Lib.QueueIDFiles(r.Context(), 0, by); err != nil {
+			log.Printf("library: queue id files: %v", err)
+		}
 	}
 	webserver.WriteJSON(w, http.StatusOK, fr)
 }

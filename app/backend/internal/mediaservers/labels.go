@@ -80,52 +80,77 @@ func (l *Linker) plexItems(ctx context.Context, m domain.MediaServer, keys map[s
 		return err
 	}
 	for _, s := range secs {
-		kind, typ := "movie", "1"
-		switch s.Type {
-		case "movie":
-		case "show":
-			kind, typ = "show", "2"
-		default:
-			continue
-		}
-		for start := 0; ; start += watchPage {
-			b, err := l.do(ctx, m, http.MethodGet, "/library/sections/"+url.PathEscape(s.Key)+"/all?type="+typ+"&includeGuids=1"+plexRange(start), nil)
-			if err != nil {
-				return err
-			}
-			type entry struct {
-				RatingKey string `xml:"ratingKey,attr"`
-				GUID      string `xml:"guid,attr"`
-				Guids     []struct {
-					ID string `xml:"id,attr"`
-				} `xml:"Guid"`
-			}
-			var mc struct {
-				Videos      []entry `xml:"Video"`
-				Directories []entry `xml:"Directory"`
-			}
-			if err := xml.Unmarshal(b, &mc); err != nil {
-				return errors.New("the server's answer was not a Plex library list")
-			}
-			list := append(mc.Videos, mc.Directories...)
-			for _, d := range list {
-				gs := []string{d.GUID}
-				for _, g := range d.Guids {
-					gs = append(gs, g.ID)
-				}
-				for _, g := range gs {
-					if id := keys[kind+"|"+plexGUID(g)]; id != 0 {
-						each(kind, plexItem{section: s.Key, ratingKey: d.RatingKey, typ: typ}, id)
-						break
-					}
+		err := l.plexWalk(ctx, m, s, func(kind, typ, ratingKey string, ids []string) {
+			for _, id := range ids {
+				if title := keys[kind+"|"+id]; title != 0 {
+					each(kind, plexItem{section: s.Key, ratingKey: ratingKey, typ: typ}, title)
+					return
 				}
 			}
-			if len(list) < watchPage {
-				break
-			}
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// plexWalk reads every movie or show in one Plex movie or TV library, a
+// page at a time, with the ids (tmdb:1, tvdb:2, imdb:tt3) in its Guid tags
+// and old agents' guid. Other libraries are skipped.
+func (l *Linker) plexWalk(ctx context.Context, m domain.MediaServer, s plexSection, each func(kind, typ, ratingKey string, ids []string)) error {
+	kind, typ := "movie", "1"
+	switch s.Type {
+	case "movie":
+	case "show":
+		kind, typ = "show", "2"
+	default:
+		return nil
+	}
+	for start := 0; ; start += watchPage {
+		b, err := l.do(ctx, m, http.MethodGet, "/library/sections/"+url.PathEscape(s.Key)+"/all?type="+typ+"&includeGuids=1"+plexRange(start), nil)
+		if err != nil {
+			return err
+		}
+		type entry struct {
+			RatingKey string `xml:"ratingKey,attr"`
+			GUID      string `xml:"guid,attr"`
+			Guids     []struct {
+				ID string `xml:"id,attr"`
+			} `xml:"Guid"`
+		}
+		var mc struct {
+			Videos      []entry `xml:"Video"`
+			Directories []entry `xml:"Directory"`
+		}
+		if err := xml.Unmarshal(b, &mc); err != nil {
+			return errors.New("the server's answer was not a Plex library list")
+		}
+		list := append(mc.Videos, mc.Directories...)
+		for _, d := range list {
+			var ids []string
+			for _, g := range append([]string{d.GUID}, guidIDs(d.Guids)...) {
+				if id := plexGUID(g); id != "" {
+					ids = append(ids, id)
+				}
+			}
+			each(kind, typ, d.RatingKey, ids)
+		}
+		if len(list) < watchPage {
+			return nil
+		}
+	}
+}
+
+// guidIDs are the id attributes of Plex Guid tags.
+func guidIDs(gs []struct {
+	ID string `xml:"id,attr"`
+}) []string {
+	out := make([]string, 0, len(gs))
+	for _, g := range gs {
+		out = append(out, g.ID)
+	}
+	return out
 }
 
 // plexLabels reads the labels one Plex item has now.

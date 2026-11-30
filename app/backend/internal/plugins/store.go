@@ -30,9 +30,11 @@ type RemoveMode string
 const (
 	// RemoveDelete wipes the plugin's folder and its state entry.
 	RemoveDelete RemoveMode = "delete"
-	// RemoveKeep disables the plugin and keeps its program and data.
-	RemoveKeep RemoveMode = "keep"
 )
+
+// keptReason marks a plugin removed by an earlier build that kept its data.
+// The engine wipes such leftovers at start, so they show as not installed.
+const keptReason = "removed, data kept"
 
 const (
 	stateName   = "state.json"
@@ -42,11 +44,29 @@ const (
 
 // State is what the Engine remembers between starts.
 type State struct {
-	ListCounter  uint64                `json:"list_counter"`
-	BlockCounter uint64                `json:"block_counter"`
+	ListCounter  uint64 `json:"list_counter"`
+	BlockCounter uint64 `json:"block_counter"`
+	// TestCounter is the counter of the last test-version list accepted.
+	TestCounter uint64 `json:"test_counter,omitempty"`
+	// DevMode is the owner's choice to run unsigned plugins from the
+	// developer folder (dev.go); off by default.
+	DevMode bool `json:"dev_mode,omitempty"`
+	// TestVersions lists the plugins whose owner asked for test versions.
+	TestVersions map[string]bool `json:"test_versions,omitempty"`
 	// BlockCheckedAt is when the blocklist last verified.
-	BlockCheckedAt time.Time           `json:"block_checked_at,omitempty"`
-	Plugins      map[string]*Installed `json:"plugins"`
+	BlockCheckedAt time.Time `json:"block_checked_at,omitempty"`
+	// AllowNoFileLock is the owner's one choice, for the whole install, to
+	// let signed plugins start when the system cannot give them the file
+	// lock; memory, process and CPU limits stay on. NoFileLockAsked is true
+	// once the owner answered.
+	AllowNoFileLock bool `json:"allow_no_file_lock,omitempty"`
+	NoFileLockAsked bool `json:"no_file_lock_asked,omitempty"`
+	// AllowNoNetLock is the same choice for the network lock: plugins that
+	// list hosts may start when the system cannot keep them to those hosts.
+	// UDP, raw sockets and the proxy settings stay on.
+	AllowNoNetLock bool                  `json:"allow_no_net_lock,omitempty"`
+	NoNetLockAsked bool                  `json:"no_net_lock_asked,omitempty"`
+	Plugins        map[string]*Installed `json:"plugins"`
 }
 
 // Installed is one installed plugin.
@@ -57,6 +77,22 @@ type Installed struct {
 	Dir            string `json:"dir"`
 	Enabled        bool   `json:"enabled"`
 	DisabledReason string `json:"disabled_reason,omitempty"`
+	// AllowNoFileLock is the old per-plugin choice; Load folds it into the
+	// install-wide State.AllowNoFileLock and it is no longer written.
+	AllowNoFileLock bool `json:"allow_no_file_lock,omitempty"`
+	// Approval is what the owner approved: hosts, folders and the real
+	// folders chosen. Installs from before 1.2.1 have none (see approvalFor).
+	Approval *Approval `json:"approval,omitempty"`
+	// Pending is an update waiting for the owner's approval; this version
+	// keeps running meanwhile.
+	Pending *Pending `json:"pending,omitempty"`
+	// Key is the signing key (hex) of the list this version came from; an
+	// update signed by another key is refused.
+	Key string `json:"key,omitempty"`
+	// Dev is an unsigned plugin from the developer folder; it starts only
+	// while developer mode is on. Test is a version from the test list.
+	Dev  bool `json:"dev,omitempty"`
+	Test bool `json:"test,omitempty"`
 }
 
 // Store keeps plugin programs, data folders and state under one folder.
@@ -111,6 +147,11 @@ func (s *Store) Load() (*State, error) {
 	if st.Plugins == nil {
 		st.Plugins = map[string]*Installed{}
 	}
+	for _, p := range st.Plugins {
+		if p != nil && p.AllowNoFileLock {
+			st.AllowNoFileLock, st.NoFileLockAsked, p.AllowNoFileLock = true, true, false
+		}
+	}
 	for id, p := range st.Plugins {
 		if p == nil || p.ID != id || !idRe.MatchString(id) || !semverRe.MatchString(p.Version) || !validSHA256(p.SHA256) ||
 			p.Dir != versionDir(p.Version, p.SHA256) {
@@ -130,7 +171,11 @@ func (s *Store) Install(a *Accepted) error {
 	if err != nil {
 		return err
 	}
-	if a.ListCounter < st.ListCounter || a.BlockCounter < st.BlockCounter {
+	last := st.ListCounter
+	if a.Kind == KindTest {
+		last = st.TestCounter
+	}
+	if !a.Dev && (a.ListCounter < last || a.BlockCounter < st.BlockCounter) {
 		return ErrCounterOlder
 	}
 	m := a.Manifest
@@ -167,8 +212,24 @@ func (s *Store) Install(a *Accepted) error {
 	syncDir(verDir)
 
 	old := st.Plugins[m.ID]
-	st.ListCounter, st.BlockCounter, st.BlockCheckedAt = a.ListCounter, a.BlockCounter, time.Now().UTC()
-	st.Plugins[m.ID] = &Installed{ID: m.ID, Version: m.Version, SHA256: m.SHA256, Dir: verName, Enabled: true}
+	switch {
+	case a.Dev:
+	case a.Kind == KindTest:
+		st.TestCounter, st.BlockCounter, st.BlockCheckedAt = a.ListCounter, a.BlockCounter, time.Now().UTC()
+	default:
+		st.ListCounter, st.BlockCounter, st.BlockCheckedAt = a.ListCounter, a.BlockCounter, time.Now().UTC()
+	}
+	in := &Installed{ID: m.ID, Version: m.Version, SHA256: m.SHA256, Dir: verName, Enabled: true, Dev: a.Dev, Test: a.Kind == KindTest}
+	if old != nil {
+		in.Approval = old.Approval // an update that asks for more is held at start until approved
+		in.Key = old.Key
+	}
+	// An update keeps a plugin the owner stopped stopped; one turned off by a
+	// check or a failed start gets its fresh chance.
+	if old != nil && !old.Enabled && ownerStopped(old.DisabledReason) {
+		in.Enabled, in.DisabledReason = false, old.DisabledReason
+	}
+	st.Plugins[m.ID] = in
 	if err := s.save(st); err != nil {
 		return err
 	}
@@ -178,7 +239,7 @@ func (s *Store) Install(a *Accepted) error {
 	return nil
 }
 
-// Remove deletes a plugin with its data, or disables it and keeps the data.
+// Remove deletes a plugin with its program, settings and data.
 // stop, when given, ends the running program first.
 func (s *Store) Remove(id string, mode RemoveMode, stop ...func() error) error {
 	s.mu.Lock()
@@ -187,11 +248,10 @@ func (s *Store) Remove(id string, mode RemoveMode, stop ...func() error) error {
 	if err != nil {
 		return err
 	}
-	p, ok := st.Plugins[id]
-	if !ok {
+	if _, ok := st.Plugins[id]; !ok {
 		return fmt.Errorf("%w: %s", ErrNotInstalled, id)
 	}
-	if mode != RemoveDelete && mode != RemoveKeep {
+	if mode != RemoveDelete {
 		return fmt.Errorf("unknown remove mode %q", mode)
 	}
 	for _, f := range stop {
@@ -202,26 +262,19 @@ func (s *Store) Remove(id string, mode RemoveMode, stop ...func() error) error {
 			return fmt.Errorf("stopping plugin: %w", err)
 		}
 	}
-	switch mode {
-	case RemoveDelete:
-		// Move the folder aside first, then forget it, then wipe it.
-		dir := filepath.Join(s.dir, id)
-		trash := filepath.Join(s.dir, ".trash-"+id+"-"+randomName())
-		if err := os.Rename(dir, trash); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("removing plugin folder: %w", err)
-		}
-		syncDir(s.dir)
-		delete(st.Plugins, id)
-		if err := s.save(st); err != nil {
-			os.Rename(trash, dir)
-			return err
-		}
-		return os.RemoveAll(trash)
-	case RemoveKeep:
-		p.Enabled, p.DisabledReason = false, "removed, data kept"
-		return s.save(st)
+	// Move the folder aside first, then forget it, then wipe it.
+	dir := filepath.Join(s.dir, id)
+	trash := filepath.Join(s.dir, ".trash-"+id+"-"+randomName())
+	if err := os.Rename(dir, trash); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing plugin folder: %w", err)
 	}
-	return fmt.Errorf("unknown remove mode %q", mode)
+	syncDir(s.dir)
+	delete(st.Plugins, id)
+	if err := s.save(st); err != nil {
+		os.Rename(trash, dir)
+		return err
+	}
+	return os.RemoveAll(trash)
 }
 
 // ProgramPath is where an installed plugin's program lives.
@@ -249,8 +302,13 @@ func (s *Store) DataDir(id string) string {
 	return filepath.Join(s.dir, id, dataName)
 }
 
-// save writes state to a temp file and renames it over the old one.
+// save writes state to a temp file and renames it over the old one. The
+// plugins folder may not exist yet: the owner answers the file-lock card
+// before the first install, and that answer has to be kept.
 func (s *Store) save(st *State) error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return fmt.Errorf("plugins folder: %w", err)
+	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
@@ -360,5 +418,47 @@ func (s *Store) SetEnabled(id string, on bool, reason string) error {
 		reason = ""
 	}
 	p.Enabled, p.DisabledReason = on, reason
+	return s.save(st)
+}
+
+// SetApproval stores what the owner approved for id.
+func (s *Store) SetApproval(id string, a *Approval) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.Load()
+	if err != nil {
+		return err
+	}
+	p, ok := st.Plugins[id]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrNotInstalled, id)
+	}
+	p.Approval = a
+	return s.save(st)
+}
+
+// SetAllowNoNetLock records the owner's install-wide choice to let plugins
+// with hosts start without the network lock.
+func (s *Store) SetAllowNoNetLock(on bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.Load()
+	if err != nil {
+		return err
+	}
+	st.AllowNoNetLock, st.NoNetLockAsked = on, true
+	return s.save(st)
+}
+
+// SetAllowNoFileLock records the owner's install-wide choice to let signed
+// plugins start without the file lock.
+func (s *Store) SetAllowNoFileLock(on bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.Load()
+	if err != nil {
+		return err
+	}
+	st.AllowNoFileLock, st.NoFileLockAsked = on, true
 	return s.save(st)
 }

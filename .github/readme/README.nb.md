@@ -23,7 +23,7 @@
 <p align="center"><a href="https://holyarrs.com/sponsor"><img src="https://holyarrs.com/sponsors/banner.gif" alt="Sponsors"></a></p>
 
 > [!NOTE]
-> **HolyArrs 1.2.0: en rød prikk viser hva som trenger oppmerksomhet, og tilkoblingstesten sier nøyaktig hva problemet er.** Plex-merker for forespurte titler, navn på ditt språk og over 30 rettelser. Koble til apper via MCP med nøkler du selv styrer. [Se hva som er nytt](https://holyarrs.com/whats-new/)
+> **HolyArrs 1.3.2: importer filer for hånd fra Biblioteket.** Filmfiler sjekkes for lengde, bilde og lyd før import, pluss mange rettelser. [Se hva som er nytt](https://holyarrs.com/whats-new/)
 
 > Hver eneste plakat, trailer og vurdering i HolyArrs kommer fra en server jeg drifter og betaler for selv, slik at det forblir gratis for alle. Hvis HolyArrs har gjort filmkvelden din litt bedre, holder en sponsor lyset på for oss alle 💛
 >
@@ -374,7 +374,7 @@ Imaget har ingen shell, så `docker exec -it holyarrs /bin/bash` fungerer ikke. 
 - Utestengt fra eierkontoen:
 
     ```sh
-    docker exec -i holyarrs /holyarrs reset-owner
+    docker exec -it holyarrs /holyarrs reset-owner
     ```
 
 - Versjonsnummer:

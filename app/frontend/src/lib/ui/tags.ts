@@ -30,6 +30,17 @@ export function addTags(list: string[], raw: string): string[] {
 	return out;
 }
 
+/**
+ * The tags offered under a tag box: tags in use that are not chosen yet. With text typed (read as a
+ * tag would be saved), the ones that start with it come first, then the ones that hold it elsewhere.
+ */
+export function suggestTags(known: string[], chosen: string[], typed: string): string[] {
+	const open = known.filter((t) => !chosen.includes(t));
+	const q = cleanTag(typed);
+	if (!q) return open;
+	return [...open.filter((t) => t.startsWith(q)), ...open.filter((t) => !t.startsWith(q) && t.includes(q))];
+}
+
 // A failed fetch clears the cache so the next call retries.
 export function tagsInUse(): Promise<TagUse[]> {
 	known ??= api

@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { arrowPill, memberRow, ownerRow, qualityName, qualityTag } from './quality-row.ts';
+import { alsoPills, arrowPill, manyQualities, memberRow, ownerRow, qualityName, qualityTag } from './quality-row.ts';
 import type { QualityChoice } from './types.ts';
 
 const std: QualityChoice = { id: 'standard', name: '', extra: false, pick_rules_id: 0 };
@@ -47,6 +48,34 @@ describe('the Quality row on a request sheet', () => {
 	it('starts on the preferred line when it can be asked', () => {
 		expect(memberRow([std, uhd], { prefer: '4k' }).selected).toBe('4k');
 		expect(memberRow([std, uhd], { prefer: '4k', has4k: true }).selected).toBe('standard');
+	});
+});
+
+describe('the + on an Explore card for a member', () => {
+	const own: QualityChoice = { id: 'own-hd', name: 'HD', extra: false, pick_rules_id: 3 };
+
+	it('opens the request sheet when the person may pick from more than one quality', () => {
+		expect(manyQualities([std, uhd])).toBe(true);
+		expect(manyQualities([std, own])).toBe(true);
+	});
+
+	it('asks in one tap with one quality or none (4K not allowed for this person, a Kid, or the lines could not be read)', () => {
+		expect(manyQualities([std])).toBe(false);
+		expect(manyQualities([uhd])).toBe(false);
+		expect(manyQualities([])).toBe(false);
+	});
+
+	it('decides as the sheet decides to show its Quality row', () => {
+		for (const lines of [[], [std], [std, uhd], [std, own, uhd]]) expect(manyQualities(lines)).toBe(memberRow(lines).shown);
+	});
+
+	it('reads the lines this person may use for the card kind before it sends anything', () => {
+		const src = readFileSync(new URL('./QuickAsk.svelte', import.meta.url), 'utf8');
+		const at = src.indexOf('export async function askNow(');
+		const fn = src.slice(at, src.indexOf('\n\t}\n', at));
+		expect(fn).toContain('if (manyQualities((await askQualities())[c.kind])) {');
+		expect(fn).toContain("return open(c, 'ask');");
+		expect(fn.indexOf('manyQualities(')).toBeLessThan(fn.indexOf('api.post'));
 	});
 });
 
@@ -113,5 +142,19 @@ describe('arrow keys on the quality tiles', () => {
 	});
 	it('leaves other keys alone', () => {
 		expect(arrowPill(pills, 'a', 'Enter')).toBeNull();
+	});
+});
+
+describe('alsoPills', () => {
+	const pills = memberRow([std, uhd]).pills;
+	it('offers the 4K copy on top of Standard only when picking more than one is on', () => {
+		expect(alsoPills(pills, 'standard', true).map((p) => p.key)).toEqual(['4k']);
+		expect(alsoPills(pills, 'standard', false)).toEqual([]);
+	});
+	it('never offers the picked line, a second main-copy line or one that is off', () => {
+		const own: QualityChoice = { id: 'own-hd', name: 'HD', extra: false, pick_rules_id: 3 };
+		expect(alsoPills(memberRow([std, own, uhd]).pills, '4k', true)).toEqual([]);
+		expect(alsoPills(memberRow([std, uhd], { has4k: true }).pills, 'standard', true)).toEqual([]);
+		expect(alsoPills(pills, '', true)).toEqual([]);
 	});
 });

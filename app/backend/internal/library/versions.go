@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
@@ -28,7 +29,7 @@ var (
 	// ErrVersionFolder says the folder a Version would get is another
 	// title's folder in the same Library folder.
 	// ErrFourKTaken says the title already has its 4K copy.
-	ErrFourKTaken = errors.New("this title already has a 4K Version")
+	ErrFourKTaken    = errors.New("this title already has a 4K Version")
 	ErrVersionFolder = errors.New("another title in that Library folder already uses the folder this Version would get; choose another label or Library folder")
 )
 
@@ -45,6 +46,10 @@ type VersionInput struct {
 	// FourK makes it the title's 4K copy. A copy labelled 4K or on Pick
 	// rules named 4K is the 4K copy too when the title has none yet.
 	FourK bool `json:"four_k"`
+	// ExistingFolder keeps FolderName as a folder already on disk, named
+	// as another app named it (a colon or a question mark included), as
+	// adopting a folder does. Only the move from other apps sets it.
+	ExistingFolder bool `json:"-"`
 }
 
 // VersionChange is an edit of one Version.
@@ -111,7 +116,7 @@ func CheckVersionFolder(ctx context.Context, db database.Querier, id int64, titl
 	} else if lf.Kind != "movie" {
 		return lf, ErrNotMovieFolder
 	}
-	if h := CheckFolder(lf.Path, downloadPaths); !h.Usable() {
+	if h := CheckUse(lf, downloadPaths); !h.Usable() {
 		return lf, &FolderError{Health: h}
 	}
 	return lf, nil
@@ -157,6 +162,15 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 		keep = *in.KeepUpToDate
 	}
 	folder := main.FolderName
+	flat := mediafiles.FolderFlat(ctx, tx, in.LibraryFolderID)
+	if folder == "" && !flat {
+		// The main copy is a loose file; this one gets a folder.
+		year := 0
+		if t.Year != nil {
+			year = *t.Year
+		}
+		folder = importer.FolderName(t.Name, year)
+	}
 	var shared int
 	if err := tx.QueryRow("SELECT count(*) FROM versions WHERE title_id = ? AND library_folder_id = ?", t.ID, in.LibraryFolderID).Scan(&shared); err != nil {
 		return v, err
@@ -166,14 +180,25 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 	}
 	if in.FolderName != "" {
 		folder = strings.TrimSpace(in.FolderName)
-		if folder != in.FolderName || !customFolderOK(folder) {
+		if folder != in.FolderName || !(customFolderOK(folder) || in.ExistingFolder && ExistingVersionFolderOK(folder)) {
 			return v, ErrVersionFolder
 		}
 	}
+	// A flat Library folder keeps every copy as a file directly in it: no
+	// folder of its own, told apart by file name.
+	if flat && in.FolderName == "" {
+		folder = ""
+	}
 	// Every Version gets a separate folder within a Library folder.
 	var clash int
-	if err := tx.QueryRow("SELECT count(*) FROM versions WHERE library_folder_id = ? AND lower(folder_name) = lower(?)",
-		in.LibraryFolderID, folder).Scan(&clash); err != nil {
+	if folder == "" {
+		if !flat {
+			return v, ErrVersionFolder
+		}
+		// A removed title's Versions no longer hold their folders, as an undone
+		// import leaves them, so the folder can be used again.
+	} else if err := tx.QueryRow(`SELECT count(*) FROM versions WHERE library_folder_id = ? AND lower(folder_name) = lower(?)
+		AND title_id IN (SELECT id FROM titles WHERE state != 'removed')`, in.LibraryFolderID, folder).Scan(&clash); err != nil {
 		return v, err
 	}
 	if clash > 0 {
@@ -182,6 +207,9 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 	fourK, err := fourKFor(tx, t.ID, label, in.PickRulesID, in.FourK)
 	if err != nil {
 		return v, err
+	}
+	if mediafiles.FolderLookOnly(ctx, tx, in.LibraryFolderID) {
+		keep = false // look-only: never searched
 	}
 	v = mediafiles.Version{TitleID: t.ID, Label: label, PickRulesID: in.PickRulesID, LibraryFolderID: in.LibraryFolderID,
 		FolderName: folder, KeepUpToDate: keep, Edition: edition, AudioLanguages: audio, FourK: fourK}
@@ -324,7 +352,7 @@ func EditVersion(ctx context.Context, s *database.Store, titleID, versionID int6
 		if err := database.Update(tx, "versions", &v, by); err != nil {
 			return err
 		}
-		_, err = goodEnoughTx(ctx, tx, v, t.KeepUpToDate && v.KeepUpToDate, by)
+		_, err = goodEnoughTx(ctx, tx, v, t.KeepUpToDate, by)
 		return err
 	})
 	return v, err
@@ -465,6 +493,20 @@ func MainLabel(fourK bool) string {
 		return mediafiles.FourKName
 	}
 	return "Main"
+}
+
+// ExistingVersionFolderOK says a folder already on disk, named as another
+// app named it, can be kept as a Version's folder: the check adding a
+// Version with ExistingFolder makes, so the move's plan can make it first.
+func ExistingVersionFolderOK(folder string) bool {
+	return folder == strings.TrimSpace(folder) && (customFolderOK(folder) || validFolder(folder) && !strings.Contains(folder, "/"))
+}
+
+// NewVersionFolderOK says a folder not on disk yet can be a Version's
+// folder: a name every system can create, the check adding a Version
+// without ExistingFolder makes.
+func NewVersionFolderOK(folder string) bool {
+	return folder == strings.TrimSpace(folder) && customFolderOK(folder)
 }
 
 // customFolderOK says a Version's own folder name is safe: one folder, or

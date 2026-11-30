@@ -23,7 +23,7 @@
 <p align="center"><a href="https://holyarrs.com/sponsor"><img src="https://holyarrs.com/sponsors/banner.gif" alt="Sponsors"></a></p>
 
 > [!NOTE]
-> **HolyArrs 1.2.0: egy piros pont mutatja, mi kér figyelmet, a kapcsolatpróba pedig megnevezi a pontos hibát.** Plex-címkék a kért címekhez, nevek a nyelveden és több mint 30 javítás. Kapcsolj appokat MCP-n át olyan kulcsokkal, amelyeket te kezelsz. [Újdonságok](https://holyarrs.com/whats-new/)
+> **HolyArrs 1.3.2: fájlok kézi importálása a Könyvtárból.** A filmfájlok hosszát, képét és hangját importálás előtt ellenőrzi, és sok javítás is érkezett. [Újdonságok](https://holyarrs.com/whats-new/)
 
 > A HolyArrsodban minden poszter, trailer és értékelés egy általam üzemeltetett és fizetett szerverről jön, hogy mindenkinek ingyenes maradhasson. Ha a HolyArrs egy kicsit jobbá tette a filmes estédet, egy szponzoráció mindannyiunk számára életben tartja a projektet 💛
 >
@@ -374,7 +374,7 @@ Az image-ben nincs shell, ezért a `docker exec -it holyarrs /bin/bash` nem műk
 - Kizártad magad a tulajdonosi fiókból:
 
     ```sh
-    docker exec -i holyarrs /holyarrs reset-owner
+    docker exec -it holyarrs /holyarrs reset-owner
     ```
 
 - Verziószám:

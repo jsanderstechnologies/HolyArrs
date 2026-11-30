@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
@@ -21,17 +22,13 @@ import (
 // KindRefreshArtists is the 12-hour artist refresh, or every artist by hand.
 const KindRefreshArtists = "refresh_artists"
 
-type useCacheKey struct{}
-
-// useCache lets a refresh read the lookup cache (the refresh right after an
-// add: the add just fetched the same answers).
-func useCache(ctx context.Context) context.Context {
-	return context.WithValue(ctx, useCacheKey{}, true)
-}
-
 // ArtistRefresh says what one artist details refresh did.
 type ArtistRefresh struct {
 	Dropped bool `json:"dropped,omitempty"`
+	// AlbumsFailed counts albums whose editions could not be read this run;
+	// they are skipped, never fail the whole artist.
+	AlbumsFailed int   `json:"albums_failed,omitempty"`
+	FirstFailure error `json:"-"`
 	ArtistSync
 }
 
@@ -47,6 +44,9 @@ func (s *Service) RefreshArtist(ctx context.Context, titleID int64, by domain.Ac
 	}
 	if t.Kind != "artist" {
 		return out, ErrNotArtist
+	}
+	if t.State == "removed" {
+		return out, nil // removed while queued: nothing left to refresh
 	}
 	p, err := s.artists()
 	if err != nil {
@@ -65,9 +65,12 @@ func (s *Service) RefreshArtist(ctx context.Context, titleID int64, by domain.Ac
 	if errors.Is(err, metadata.ErrArtistNotFound) {
 		out.Dropped = true
 		first := t.DroppedAt == nil
+		// "Not found": no details were fetched, so the fetch time is left
+		// as it was (same as RefreshTitle, #1013). An artist never fetched
+		// stays "never fetched" and is asked again on the next run.
 		err := s.Store.Write(ctx, func(tx *sql.Tx) error {
-			_, err := tx.Exec("UPDATE titles SET dropped_at = COALESCE(dropped_at, ?), refreshed_at = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-				database.FormatTime(now), database.FormatTime(now), database.FormatTime(now), ActorText(by), titleID)
+			_, err := tx.Exec("UPDATE titles SET dropped_at = COALESCE(dropped_at, ?), updated_at = ?, updated_by = ? WHERE id = ?",
+				database.FormatTime(now), database.FormatTime(now), ActorText(by), titleID)
 			return err
 		})
 		if err == nil && first {
@@ -108,11 +111,32 @@ func (s *Service) RefreshArtist(ctx context.Context, titleID int64, by domain.Ac
 	if err != nil {
 		return out, err
 	}
-	for _, al := range albums {
+	read, refusedInRow := 0, 0
+	for i, al := range albums {
 		if ctx.Err() != nil {
 			return out, ctx.Err()
 		}
+		// Removed mid-run: stop asking for Pressings. Checked every
+		// few albums so a big artist is not one read per album.
+		if i%removedCheckEvery == removedCheckEvery-1 && s.titleRemoved(ctx, titleID) {
+			return out, nil
+		}
+		if refusedInRow >= refusedAlbumsStop {
+			// The server turned down several albums in a row: the rest would
+			// be turned down too, so they wait for the next run.
+			out.AlbumsFailed += len(albums) - i
+			break
+		}
 		ps, err := p.Pressings(lctx, al.SourceIDs["musicbrainz"])
+		// A busy server is asked again a couple of times before the album is skipped.
+		for try := 0; try < 2 && (errors.Is(err, metadata.ErrServiceBusy) || errors.Is(err, metadata.ErrMusicBusy)); try++ {
+			select {
+			case <-ctx.Done():
+				return out, ctx.Err()
+			case <-time.After(busyWait):
+			}
+			ps, err = p.Pressings(lctx, al.SourceIDs["musicbrainz"])
+		}
 		cut := errors.Is(err, metadata.ErrListCut)
 		switch {
 		case errors.Is(err, metadata.ErrArtistNotFound), err == nil && len(ps) == 0:
@@ -120,8 +144,22 @@ func (s *Service) RefreshArtist(ctx context.Context, titleID int64, by domain.Ac
 			// leave the album as it is; the album list decides whether it goes.
 			continue
 		case err != nil && !cut:
-			return out, fmt.Errorf("album %s: %w", al.Name, err)
+			if ctx.Err() != nil {
+				return out, ctx.Err()
+			}
+			// One album that cannot be read is skipped; the rest carry on.
+			out.AlbumsFailed++
+			if out.FirstFailure == nil {
+				out.FirstFailure = fmt.Errorf("album %s: %w", al.Name, err)
+			}
+			log.Printf("library: artist %d: album %s skipped: %v", titleID, al.Name, err)
+			if serverRefused(err) {
+				refusedInRow++
+			}
+			continue
 		}
+		refusedInRow = 0
+		read++
 		err = s.Store.Write(ctx, func(tx *sql.Tx) error {
 			res, err := syncPressingsTx(ctx, tx, t, al.ID, ps, cut, defs.PressingRule, now, by)
 			out.add(res)
@@ -129,6 +167,20 @@ func (s *Service) RefreshArtist(ctx context.Context, titleID int64, by domain.Ac
 		})
 		if err != nil {
 			return out, err
+		}
+	}
+	if out.AlbumsFailed > 0 {
+		// Skipped albums are asked again on the next refresh run, not after
+		// the usual 12 hours to 30 days: the artist reads as never fetched.
+		if err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.Exec("UPDATE titles SET refreshed_at = NULL WHERE id = ?", titleID)
+			return err
+		}); err != nil {
+			return out, err
+		}
+		if read == 0 {
+			// Not one album could be read: the lookup was refused, say so.
+			return out, out.FirstFailure
 		}
 	}
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
@@ -141,7 +193,8 @@ func (s *Service) RefreshArtist(ctx context.Context, titleID int64, by domain.Ac
 	}
 	data := map[string]any{"albums_added": out.AlbumsAdded, "albums_changed": out.AlbumsChanged, "albums_removed": out.AlbumsRemoved,
 		"albums_dropped": out.AlbumsDropped, "pressings_chosen": out.PressingsChosen, "tracks_added": out.TracksAdded,
-		"tracks_changed": out.TracksChanged, "tracks_removed": out.TracksRemoved, "tracks_dropped": out.TracksDropped}
+		"tracks_changed": out.TracksChanged, "tracks_removed": out.TracksRemoved, "tracks_dropped": out.TracksDropped,
+		"albums_failed": out.AlbumsFailed}
 	s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventTitleRefreshed, TitleID: &titleID, JobID: jobID,
 		Summary: "Refreshed details of " + t.Name + " from MusicBrainz", Data: data, GroupKey: GroupKey(titleID)})
 	if out.AlbumsAdded+out.AlbumsRemoved+out.AlbumsDropped+out.TracksAdded+out.TracksRemoved+out.TracksDropped > 0 {
@@ -149,7 +202,14 @@ func (s *Service) RefreshArtist(ctx context.Context, titleID int64, by domain.Ac
 			Summary: fmt.Sprintf("%s: %d new albums, %d removed, %d no longer listed but kept; %d new tracks, %d removed, %d no longer listed but kept",
 				t.Name, out.AlbumsAdded, out.AlbumsRemoved, out.AlbumsDropped, out.TracksAdded, out.TracksRemoved, out.TracksDropped)})
 	}
+	if out.AlbumsFailed > 0 {
+		s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventTitleRefreshed, TitleID: &titleID, JobID: jobID, GroupKey: GroupKey(titleID), Data: data,
+			Summary: fmt.Sprintf("%s: %d albums could not be read and will be tried again", t.Name, out.AlbumsFailed)})
+	}
 	s.trackGateEvents(ctx, t, out.Opened, out.Closed, by, jobID)
+	if out.PressingsChosen+out.TracksAdded+out.TracksChanged > 0 {
+		s.rematchArtist(ctx, titleID, by)
+	}
 	return out, nil
 }
 
@@ -317,20 +377,12 @@ func (s *Service) SetAlbum(ctx context.Context, partID int64, keep *bool, pressi
 	if pressingID != 0 {
 		data["pressing_id"] = pressingID
 	}
-	s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventAlbumChanged, TitleID: &t.ID, Summary: fmt.Sprintf("%s: %s: %s", t.Name, p.Name, joinWords(changed)),
+	s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventAlbumChanged, TitleID: &t.ID, Summary: fmt.Sprintf("%s: %s: %s", t.Name, p.Name, strings.Join(changed, "; ")),
 		Data: data, GroupKey: GroupKey(t.ID)})
-	return p, nil
-}
-
-func joinWords(ws []string) string {
-	out := ""
-	for i, w := range ws {
-		if i > 0 {
-			out += "; "
-		}
-		out += w
+	if pressingID != 0 {
+		s.rematchArtist(ctx, t.ID, by)
 	}
-	return out
+	return p, nil
 }
 
 // pressingLabel names a Pressing for people: "First Light (2020, XW, Digital Media, 2 tracks)".
@@ -349,21 +401,10 @@ func pressingLabel(p domain.AlbumPressing) string {
 		}
 	}
 	if len(formats) > 0 {
-		parts = append(parts, joinComma(formats))
+		parts = append(parts, strings.Join(formats, ", "))
 	}
 	parts = append(parts, fmt.Sprintf("%d tracks", p.TrackCount))
-	return p.Name + " (" + joinComma(parts) + ")"
-}
-
-func joinComma(ws []string) string {
-	out := ""
-	for i, w := range ws {
-		if i > 0 {
-			out += ", "
-		}
-		out += w
-	}
-	return out
+	return p.Name + " (" + strings.Join(parts, ", ") + ")"
 }
 
 // ArtistChoices are an artist's choices a person can change after adding.
@@ -585,21 +626,29 @@ type ArtistTotals struct {
 	// Downloading counts tracks on the way; Failed, failed or waiting on a decision.
 	Downloading, Failed int
 	NextRelease         *time.Time
+	// LastRelease is the newest included album already out.
+	LastRelease *time.Time
 }
 
 // Totals counts an artist's albums and tracks in two aggregate queries, so
 // the Title list does not read every album and pressing row.
 func Totals(ctx context.Context, db database.Querier, titleID int64, now time.Time) (ArtistTotals, error) {
 	var t ArtistTotals
-	var next sql.NullString
-	err := db.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(included), 0), min(CASE WHEN included AND release_date > ? THEN release_date END)
-		FROM parts WHERE title_id = ? AND kind = 'album'`, database.FormatTime(now), titleID).Scan(&t.Albums, &t.Included, &next)
+	var next, last sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(included), 0), min(CASE WHEN included AND release_date > ? THEN release_date END),
+		max(CASE WHEN included AND release_date <= ? THEN release_date END)
+		FROM parts WHERE title_id = ? AND kind = 'album'`, database.FormatTime(now), database.FormatTime(now), titleID).Scan(&t.Albums, &t.Included, &next, &last)
 	if err != nil {
 		return t, err
 	}
 	if next.Valid {
 		if at, err := time.Parse(database.TimeLayout, next.String); err == nil {
 			t.NextRelease = &at
+		}
+	}
+	if last.Valid {
+		if at, err := time.Parse(database.TimeLayout, last.String); err == nil {
+			t.LastRelease = &at
 		}
 	}
 	err = db.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(s.state IN (?, ?)), 0), COALESCE(sum(s.state = ?), 0),
@@ -724,4 +773,15 @@ func (s *Service) IncludeAlbumsThen(ctx context.Context, titleID int64, partIDs 
 	_, _, err = s.Queue.Enqueue(ctx, KindRefreshTitle, &domain.Subject{Type: "title", ID: t.ID}, params,
 		fmt.Sprintf("refresh_title:%d", t.ID), by)
 	return err
+}
+
+// removedCheckEvery is how many albums a refresh reads between checks that
+// the artist is still in the library.
+const removedCheckEvery = 5
+
+// titleRemoved says whether the title was removed since the job started.
+func (s *Service) titleRemoved(ctx context.Context, titleID int64) bool {
+	var state string
+	err := s.Store.Read().QueryRowContext(ctx, "SELECT state FROM titles WHERE id = ?", titleID).Scan(&state)
+	return err == nil && state == "removed"
 }

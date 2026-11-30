@@ -51,7 +51,9 @@ export interface LifeFacts {
 export const STAGE_WEIGHT = { asked: 8, approved: 30, getting: 45, getting_end: 92, ready: 100 } as const;
 
 /** Places an ask on its line; `facts` adds what is known beyond its state. */
-export function lifecycle(a: Pick<Ask, 'state' | 'title_id' | 'adding'>, facts: LifeFacts = {}): Life {
+export function lifecycle(a: Pick<Ask, 'state' | 'title_id' | 'adding' | 'owned_on'>, facts: LifeFacts = {}): Life {
+	// Still waiting, but a media server already holds it in a library counted as owned: nothing needs getting.
+	if (a.state === 'asked' && a.owned_on?.length) return { stage: 'ready', pct: 100, tone: 'ok', status: 'on a media server', label: t('requests.life.onServer', { server: a.owned_on[0] }) };
 	if (a.state === 'asked') return { stage: 'asked', pct: STAGE_WEIGHT.asked, tone: 'wait', status: 'waiting', label: t('requests.life.waiting') };
 	if (a.state === 'turned_down') return { stage: 'declined', pct: 100, tone: 'off', status: 'declined', label: t('requests.life.declined') };
 	if (a.state === 'available') return ready(facts);

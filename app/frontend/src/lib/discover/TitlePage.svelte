@@ -1,4 +1,6 @@
 <script lang="ts">
+	import PluginCards from '#lib/ui/PluginCards.svelte';
+	import { titleSections, type PluginCard } from '#lib/ui/plugin-cards.ts';
 	import { t, appLocale } from '#lib/core/i18n/i18n.svelte.ts';
 	import '#lib/ui/title-page.css';
 	import PageLoader from '#lib/ui/PageLoader.svelte';
@@ -8,7 +10,7 @@
 	import TitleRows from '#lib/ui/TitleRows.svelte';
 	import FollowButton from '#lib/ui/FollowButton.svelte';
 	import type { InfoDetails } from '#lib/ui/title-info.ts';
-	import { tmdbArtName } from '#lib/ui/title-cards.ts';
+	import { ownedOnWords, tmdbArtName } from '#lib/ui/title-cards.ts';
 	import { loadExtras, scoreName, type OutsideScore } from '#lib/ui/outside-ratings.ts';
 	import { ratingPicks, shownRatings } from '#lib/ui/rating-picks.svelte.ts';
 	import { loadWikiFacts, type WikiAward } from '#lib/ui/wiki-facts.ts';
@@ -49,6 +51,9 @@
 	import { date } from '#lib/core/format.ts';
 	import type { MenuItem } from '#lib/ui/Menu.svelte';
 	import HideSheet from './HideSheet.svelte';
+	import CheckReleasesSheet from './CheckReleasesSheet.svelte';
+	import { chosenToast } from '#lib/mediafiles/index.ts';
+	import type { Choice, ReleaseView } from '#lib/core/types.ts';
 	import { hiddenPill, type Hide } from './hidden.ts';
 
 
@@ -122,6 +127,8 @@
 	});
 	const askers = $derived(owned ? (askedBy.titles[String(owned.id)]?.askers ?? []) : []);
 	const mayAsk = $derived(session.can('ask') && !manage);
+	// A media server holds it in a library counted as owned, though the Library does not.
+	const ownedOn = $derived(!owned && details?.ownedOn?.length ? details.ownedOn[0] : undefined);
 	// A show in the Library can still be asked for the seasons it does not keep up to date.
 	const kept = $derived(owned ? keptSeasons(owned) : []);
 	const complete = $derived(owned ? completeSeasons(owned) : []);
@@ -132,6 +139,7 @@
 		if (mayAsk) void fourKReady().then((r) => (fourKMovies = r.movie));
 	});
 	// Phones share one row between the 4K, Follow and Trailer buttons: the 4K caption shortens to "4K" so it is never cut to "Req…".
+	// Choose a release does the same: a pill reading "Releases" on phones, where a round icon has no hover label.
 	let phone = $state(false);
 	$effect(() => {
 		const mq = matchMedia('(max-width: 767px)');
@@ -207,20 +215,54 @@
 			allCast = false;
 		});
 	});
+	// The Library folders and Pick rules the add sheets offer; a failed load shows in the sheet with Try again.
+	let choicesLoaded = $state(false);
+	let choicesFailed = $state(false);
+	function loadAddChoices() {
+		choicesFailed = false;
+		Promise.all([
+			api.get<{ library_folders: LibraryFolder[] }>('/library-folders').then((r) => (folders = r.library_folders)),
+			api.get<{ pick_rules: PickRulesView[] }>('/pick-rules').then((r) => (rules = r.pick_rules))
+		]).then(
+			() => (choicesLoaded = true),
+			() => ((choicesFailed = true), (choicesLoaded = true))
+		);
+	}
 	$effect(() => {
 		if (!manage || loadedSettings) return;
 		loadedSettings = true;
-		api.get<{ library_folders: LibraryFolder[] }>('/library-folders').then((r) => (folders = r.library_folders)).catch(() => {});
-		api.get<{ pick_rules: PickRulesView[] }>('/pick-rules').then((r) => (rules = r.pick_rules)).catch(() => {});
+		loadAddChoices();
 		api.get<GateDefaults>('/settings/release-gate').then((r) => (gateDefault = r.release_gate)).catch(() => {});
 		api.get<ShowSettings>('/settings/shows').then((r) => (showDefaults = r)).catch(() => {});
 		// The add dialogs wait for the saved defaults, fetched once per visit.
 		savedDefaults.forget();
 		void savedDefaults.load();
 	});
-	function added(title: TitleView) {
-		toasts.push(t('discover.titlePage.added2', { name: title.name }), 'ok');
-		void goto(to(`/library/${title.id}`));
+	// Check releases: the release picked before the movie was added; it is sent once the add sheet has added it.
+	let checkOpen = $state(false);
+	let checked: { checkId: number; release: ReleaseView } | null = null;
+	function checkPicked(r: ReleaseView, rulesId: number, checkId: number) {
+		checked = { checkId, release: r };
+		addMovie?.open(details?.movie as LookupMovie, { choose: true, rulesId });
+	}
+	async function added(title: TitleView, choose = false) {
+		toasts.push(t('discover.titlePage.added2', { name: title.name }), 'ok', { href: `/library/${title.id}` });
+		const pick = choose ? checked : null;
+		checked = null;
+		if (pick) {
+			// Send the checked release; if that fails, the release list on the Library page offers the rest.
+			try {
+				chosenToast(await api.post<Choice>(`/releases/check/${pick.checkId}/pick`, { release_id: pick.release.id, title_id: title.id, force: pick.release.needs_force }));
+				return void goto(to(`/library/${title.id}`));
+			} catch (e) {
+				toasts.push(t('mediafiles.releaseSheet.sendFailed'), 'fail', { body: message(e) });
+				await api.post(`/titles/${title.id}/search`, { choose: false }).catch(() => {});
+				return void goto(to(`/library/${title.id}?pick`));
+			}
+		}
+		// Choose a release: start the pick-it-yourself search, then open the release list on the Library page.
+		if (choose) await api.post(`/titles/${title.id}/search`, { choose: false }).catch((e) => toasts.push(t('mediafiles.title.startFailed'), 'fail', { body: message(e) }));
+		void goto(to(`/library/${title.id}${choose ? '?pick' : ''}`));
 	}
 	/** Add all put this page's own movie in the Library: the page shows it as owned, without leaving. */
 	function ownAdded(id: number) {
@@ -358,7 +400,9 @@
 		const languages = [
 			...row(t('discover.titlePage.originalLanguage'), lang),
 			...row(t('discover.titlePage.spokenLanguages'), (i?.spokenLanguages.length ?? 0) > 1 ? i?.spokenLanguages.join(', ') : ''),
-			...row(t('discover.titlePage.originalTitle'), i?.originalTitle)
+			...row(t('discover.titlePage.originalTitle'), i?.originalTitle),
+			// The other names searches and file matching also use.
+			...row(t('discover.titlePage.otherNames'), (owned?.other_names ?? []).filter((n) => n !== i?.originalTitle && n !== d.name).slice(0, 5).join(' · '))
 		];
 		const release = [
 			...row(t('discover.titlePage.digital'), i?.dates.digital ? fmtDay(i.dates.digital) : ''),
@@ -387,6 +431,13 @@
 	const crumbs = $derived(details ? [{ href: to('/explore'), label: t('discover.titlePage.explore') }, { href: to(detailPath(details.kind, details.tmdb)), label: details.year ? `${details.name} (${details.year})` : details.name }] : []);
 	// The breadcrumb's parent for a page opened fresh is the title's section (Movies or TV shows). From the Library grid it goes back to the grid with its filters (backHref).
 	const sectionCrumb = $derived(details?.kind === 'show' ? { label: t('discover.titlePage.tvShows'), href: backHref ?? to('/library?kind=show') } : { label: t('discover.titlePage.movies'), href: backHref ?? to('/library?kind=movie') });
+	// Title page sections from running plugins, for titles in the Library: plain data drawn here.
+	let pluginSections = $state<PluginCard[]>([]);
+	$effect(() => {
+		const id = owned?.id;
+		pluginSections = [];
+		if (id) void titleSections(id).then((c) => (pluginSections = c));
+	});
 </script>
 
 <svelte:head><title>{details?.name ? `${details.name} · HolyArrs` : `${kindWord} · HolyArrs`}</title></svelte:head>
@@ -418,8 +469,8 @@
 			tagline={info?.tagline}
 			certification={rich?.certification ?? certOf(d.rating)}
 			score={rich?.score ?? scoreOf(d.rating)}
-			status={hiddenShown(d) ? 'turned_down' : d.neverAdd || d.ask ? heroPill(d).kind : undefined}
-			statusLabel={hiddenShown(d) ? hiddenPill(d.hides ?? [], people) : d.neverAdd || d.ask ? heroPill(d).label : undefined}
+			status={hiddenShown(d) ? 'turned_down' : ownedOn ? 'in_library' : d.neverAdd || d.ask ? heroPill(d).kind : undefined}
+			statusLabel={hiddenShown(d) ? hiddenPill(d.hides ?? [], people) : ownedOn ? ownedOnWords(ownedOn) : d.neverAdd || d.ask ? heroPill(d).label : undefined}
 			vtName={tmdbArtName(d.kind, d.tmdb)}
 		>
 			{#snippet byline()}{#if owned}<AskedByLine {askers} />{#if ownState.kind !== 'have' && ownState.kind !== 'downloading'}<SearchOutcomeLine titleId={owned.id} />{/if}{/if}{/snippet}
@@ -435,10 +486,11 @@
 				{:else if manage && !d.neverAdd}
 					{#if d.kind === 'movie' && d.movie}
 						<ActionButton icon="plus" label={t('discover.titlePage.addToTheLibrary', { name: d.name })} caption={t('discover.titlePage.addToLibrary')} primary onclick={() => addMovie?.open(d.movie as LookupMovie)} />
+						<ActionButton icon="grid" pill={phone} label={t('discover.titleOwned.checkReleases')} caption={phone ? t('library.title.releases') : t('discover.titleOwned.checkReleases')} onclick={() => (checkOpen = true)} data-testid="hero-choose-release" />
 					{:else if d.kind === 'show' && d.show}
 						<ActionButton icon="plus" label={t('discover.titlePage.addToTheLibrary', { name: d.name })} caption={t('discover.titlePage.addToLibrary')} primary onclick={() => addShow?.open(d.show as LookupShow)} />
 					{/if}
-				{:else if mayAsk && !d.neverAdd}
+				{:else if mayAsk && !d.neverAdd && !(ownedOn && d.kind === 'movie')}
 					{#if d.kind === 'movie'}
 						<ActionButton icon="wish" label={d.ask ? t('discover.titlePage.askForToo', { name: d.name }) : t('discover.titlePage.askFor', { name: d.name })} caption={d.ask?.mine ? t('discover.titlePage.requestedCaption') : d.ask ? t('discover.titlePage.requestToo') : t('discover.titlePage.request')} primary disabled={!!d.ask?.mine} onclick={() => askMovieDialog?.open({ tmdb: d.tmdb, name: d.name, year: d.year, ask: d.ask, ask4k: d.ask4k, has4k: d.has4k })} />
 						{@render ask4kButton(d)}
@@ -484,6 +536,9 @@
 				{#if topScores.length || topTmdb}<span class="sep" aria-hidden="true">·</span><a class="top-scores" href="#ratings" title={t('discover.titlePage.allRatings')}><TitleScores scores={topScores} tmdb={topTmdb} variant="mono" /></a>{/if}
 			</div>
 		{/snippet}
+		{#snippet linkLine()}
+			{#if outLinks.length}<ul class="tagchips out-links" data-testid="title-links">{#each outLinks as l (l.name)}<li><a href={l.href} target="_blank" rel="noopener noreferrer">{l.name} ↗</a></li>{/each}</ul>{/if}
+		{/snippet}
 		{#snippet tagLine()}
 			{#if tags.length}<ul class="tagchips quiet" data-testid="title-tags">{#each tags.slice(0, 5) as t (t)}<li>{t}</li>{/each}</ul>{/if}
 		{/snippet}
@@ -507,11 +562,12 @@
 		{/if}
 		{#if !(owned && ownTab !== 'overview')}
 		<div class="side" data-testid="title-side">
-			<div class="d-left">{@render factsLine()}{@render story()}{@render tagLine()}</div>
+			<div class="d-left">{@render factsLine()}{@render linkLine()}{@render story()}{@render tagLine()}</div>
 			<dl class="side-credits">
 				{#if makers.length}<div><dt>{madeBy}</dt><dd>{@render names(makers, 2)}</dd></div>{/if}
 				{#if stars.length}<div><dt>{t('discover.titlePage.starring')}</dt><dd>{@render names(stars, 3)}</dd></div>{/if}
 				{#if d.genres.length}<div><dt>{t('discover.titlePage.genres')}</dt><dd>{d.genres.slice(0, 3).join(', ')}</dd></div>{/if}
+				{#if info?.contentNotes.length}<div data-testid="title-content-notes"><dt>{t('discover.titlePage.contains')}</dt><dd>{info.contentNotes.join(', ')}</dd></div>{/if}
 				{#if network}<div><dt>{t('discover.titlePage.network')}</dt><dd>{network}</dd></div>
 				{:else if info?.studios.length}<div><dt>{t('discover.titlePage.studio')}</dt><dd>{info.studios[0]}</dd></div>{/if}
 			</dl>
@@ -519,6 +575,7 @@
 		{@render trailers()}
 		{#if d.kind === 'show'}<SeasonFolds tmdb={d.tmdb} {seasons} fallback={d.backdrop} />{/if}
 		{@render castRow()}
+		<PluginCards cards={pluginSections} testid="title-plugin-sections" />
 		<TitleRows kind={d.kind} tmdb={d.tmdb} bind:info band={false} quickAsk={QuickAsk} ownAsk={d.kind === 'movie' && d.ask?.mine ? d.ask.state : undefined} onasked={(a) => { if (details && !a.four_k) details = { ...details, ask: { id: a.id, state: a.state, state_label: a.state_label, mine: true, people: a.people.length } }; }} onadded={ownAdded} />
 			<!-- About band: a lighter strip to the page edges, a row of cards (the title, every score, awards), three columns of label and value facts, then links out. -->
 			<section class="atv" data-testid="title-ledger">
@@ -559,7 +616,6 @@
 				</div>
 				<h3 class="atv-h3">{t('discover.titlePage.information')}</h3>
 				<dl class="atv-grid">{#each atvCols.flatMap((c) => c.rows) as r (r.label)}<div><dt>{r.label}</dt><dd>{r.value}</dd></div>{/each}</dl>
-				<p class="atv-links">{#each outLinks as l, i (l.name)}{#if i}<span class="sep" aria-hidden="true">·</span>{/if}<a href={l.href} target="_blank" rel="noopener noreferrer">{l.name} ↗</a>{/each}</p>
 			</section>
 
 		{/if}
@@ -578,12 +634,13 @@
 {/if}
 
 {#if manage}
-	<AddMovieDialog bind:this={addMovie} {folders} {rules} {gateDefault} onadded={(_m, t) => added(t)} />
-	<AddShowDialog bind:this={addShow} {folders} {rules} defaults={showDefaults} onadded={(_s, t) => added(t)} />
+	{#if details?.movie}<CheckReleasesSheet bind:open={checkOpen} movie={details.movie} {folders} {rules} onpick={checkPicked} />{/if}
+	<AddMovieDialog bind:this={addMovie} {folders} {rules} {gateDefault} loaded={choicesLoaded} failed={choicesFailed} onretry={loadAddChoices} onadded={(_m, t, choose) => void added(t, choose)} />
+	<AddShowDialog bind:this={addShow} {folders} {rules} defaults={showDefaults} loaded={choicesLoaded} failed={choicesFailed} onretry={loadAddChoices} onadded={(_s, t) => added(t)} />
 {/if}
 {#if mayAsk}
-	<AskMovieDialog bind:this={askMovieDialog} onasked={(_m, r) => movieAsked(r)} onrefused={(_m, body) => { if (typeof body.title_id === 'number') { toasts.push(t('discover.titlePage.alreadyInLibrary', { name: details?.name ?? kindWord }), 'info'); void goto(to(`/library/${body.title_id}`)); } }} />
-	<AskShowDialog bind:this={askShow} onasked={showAsked} onrefused={(_s, body) => { if (typeof body.title_id === 'number') { toasts.push(t('discover.titlePage.alreadyInLibrary', { name: details?.name ?? kindWord }), 'info'); void goto(to(`/library/${body.title_id}`)); } }} />
+	<AskMovieDialog bind:this={askMovieDialog} onasked={(_m, r) => movieAsked(r)} onrefused={(_m, body) => { if (typeof body.server === 'string' && body.server) toasts.push(t('discover.titlePage.alreadyOnServer', { name: details?.name ?? kindWord, server: body.server }), 'info'); else if (typeof body.title_id === 'number') { toasts.push(t('discover.titlePage.alreadyInLibrary', { name: details?.name ?? kindWord }), 'info'); void goto(to(`/library/${body.title_id}`)); } }} />
+	<AskShowDialog bind:this={askShow} onasked={showAsked} onrefused={(_s, body) => { if (typeof body.server === 'string' && body.server) toasts.push(t('discover.titlePage.alreadyOnServer', { name: details?.name ?? kindWord, server: body.server }), 'info'); else if (typeof body.title_id === 'number') { toasts.push(t('discover.titlePage.alreadyInLibrary', { name: details?.name ?? kindWord }), 'info'); void goto(to(`/library/${body.title_id}`)); } }} />
 {/if}
 
 <style>
@@ -636,14 +693,14 @@
 	.atv-rows dd { margin: 0; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 	.atv-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; margin: 0; }
 	.atv-grid dt { color: var(--text); font: 400 12px/16px var(--font-ui); }
-	.atv-grid dd { margin: 0; color: var(--text-muted); font: 400 12px/16px var(--font-ui); }
+	.atv-grid dd { margin: 0; color: var(--text-muted); font: 400 12px/16px var(--font-ui); overflow-wrap: anywhere; }
 	.atv-h3 { margin: 22px 0 13px; color: var(--text); font: 700 17px/21px var(--font-ui); }
-	.atv-links { display: flex; flex-wrap: wrap; align-items: center; margin: 20px 0 0; color: var(--text-muted); font: 400 12px/16px var(--font-ui); }
-	.atv-links .sep { margin: 0 8px; color: var(--text-faint); }
-	.atv-links a { color: var(--text-muted); text-decoration: none; }
-	/* A 44px-tall hit area over the 16px link line on touch phones. */
-	@media (max-width: 767px) and (pointer: coarse) { .atv-links a { position: relative; } .atv-links a::after { content: ''; position: absolute; inset: -14px 0; } }
-	.atv-links a:hover { color: var(--text); }
+	/* Links out sit under the facts line as small chips; the whole chip is the link, 44px tall on touch phones. */
+	.d-left .out-links { margin-top: -8px; }
+	.tagchips.out-links li { padding: 0; min-height: 28px; color: var(--text-muted); font-size: 12px; }
+	.out-links a { display: inline-flex; align-items: center; min-height: inherit; padding: 0 12px; color: inherit; text-decoration: none; }
+	.tagchips.out-links li:hover { color: var(--text); border-color: var(--text-faint); }
+	@media (max-width: 767px) and (pointer: coarse) { .tagchips.out-links li { min-height: 44px; } }
 	@media (max-width: 899px) { .atv-cards { grid-template-columns: minmax(0, 1fr); } .atv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; } }
 	.tagchips.quiet li { background: none; border: 1px solid var(--line); color: var(--text-muted); font-size: 12px; }
 	.fb { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border-radius: 5px; border: 1.5px solid currentColor; font: 700 11.5px/1 var(--font-ui); letter-spacing: .03em; white-space: nowrap; }

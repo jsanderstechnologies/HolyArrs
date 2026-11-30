@@ -1,0 +1,275 @@
+---
+title: Plugins
+description: The plugin manifest, the sandbox plugins run in, and how a plugin version is published.
+level: Expert
+sidebar: { order: 8 }
+---
+
+A plugin is one Linux program that HolyArrs downloads, checks and runs in a locked-down sandbox. Only plugins signed by HolyArrs install. Users see them on the Plugins page; see [Plugins](../run/plugins.md).
+
+## Where plugin code lives
+
+Plugins live in the [HolyArrs-Plugins](https://github.com/HolyArrs/HolyArrs-Plugins) repo, not in this one. Ours sit in its `plugins/<id>/` folders (Tailscale is `plugins/tailscale`); community plugins live in their authors' own repos and are listed in its `catalog/`. Each plugin folder holds its Go source and a `holyarrs-plugin.json` file. The release tools turn that folder into a published version.
+
+## The manifest
+
+Each published version has a `manifest.json`. The release tools build it from `holyarrs-plugin.json` plus the built file.
+
+| Field | Content |
+|---|---|
+| `id` | Lowercase letters, digits and dashes, up to 64 characters |
+| `name` | Shown on the Plugins page |
+| `version` | Plain `X.Y.Z`. A published version never changes |
+| `author` | Who made it |
+| `access.hosts` | Websites the plugin may reach, up to 10. Plain lowercase names; `*.example.com` covers every name under `example.com` but not `example.com` itself. No addresses, ports or paths |
+| `access.folders` | Folders the owner picks for it at install, up to 10. Either a name (read only), or `{"name": "music", "mode": "read" or "read_write", "why": "...", "required": true}` |
+| `access.actions` | HolyArrs actions it may call |
+| `access.events` | Optional. What happens in HolyArrs that the plugin wants to be told, such as `["library.add"]`. See [Events](#events) |
+| `min_app_version` | Oldest HolyArrs that may install it |
+| `sha256` | Hash of the plugin file. Added by the release tools |
+| `description` | Optional. One short line |
+| `icon` | Optional. A PNG or SVG data URL under 48 KB. In `holyarrs-plugin.json`, set `icon_file` to a `.png` or `.svg` next to it instead |
+| `support_email`, `support_url` | How people reach the author for help. A listed plugin needs at least one; the URL must be https. The Plugins page shows them under Contact |
+| `size` | Size of the plugin file in bytes for that CPU type. Added by the release tools |
+| `download_types` | Optional. Download types the plugin brings itself, beyond torrent and usenet, such as `["soulseek"]`. Up to 4, each 2 to 31 lowercase letters, digits and dashes, starting with a letter. See [Own download types](#own-download-types) |
+
+The Plugins page shows these lists to the owner before install. Installing approves the websites and events; each folder gets a real folder only once the owner picks one. An update that asks for more (a new website, event or folder, or `read_write` where `read` was approved) is installed but held until the owner approves it. An update that asks for less starts at once.
+
+### What a plugin gets
+
+- `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` point at the plugin's own proxy in HolyArrs. Use your HTTP library's standard proxy support. A connect that ignores them still ends at the proxy, which then reads the TLS server name.
+- `HOLYARRS_PLUGIN_FOLDER_<NAME>` for each approved folder (the name in capitals, other characters as `_`), and `HOLYARRS_PLUGIN_FOLDERS` as a JSON map of name to path.
+- `HOLYARRS_PLUGIN_NO_UDP=1`: UDP is not available. Only TCP to the listed websites on ports 443 and 80 works.
+
+### Own download types
+
+A plugin that serves a Source (`plugin://<id>`) and a Downloader can bring a download type of its own, for downloads that are neither torrent nor usenet:
+
+- List it in `download_types`, for example `["soulseek"]`.
+- The owner adds the plugin's Source with that type as its protocol, and a Downloader of kind `plugin` (address `plugin://<id>`) with the same type. HolyArrs refuses a type the plugin did not list.
+- Every result from that Source carries the type. A Release of that type only ever goes to a Downloader of the same type, never to a torrent or usenet client, and torrent or usenet Releases never go to it.
+- Releases of the type wait like usenet ones in the pick rules. When a protocol is preferred, two Releases that are both not on it tie on that step.
+- Sonarr- and Radarr-style API clients see the protocol as `unknown`.
+
+The `plugin-torrent` and `plugin-usenet` Downloader kinds keep working as before.
+
+## Events
+
+A plugin that lists `access.events` is told each one as it happens: one line of JSON on its standard input per event.
+
+```json
+{"event":"library.add","id":4182,"delivery":"c562d0875d914e3b","at":"2026-11-24T06:15:47Z","payload":{"moment":"add","event_kind":"title_added","subject":"Added: Arrival (2016)","text":"Added Arrival","movie":{"id":1,"name":"Arrival","year":2016,"tmdb":"329865","imdb":"tt2543164"},"data":{}}}
+```
+
+- Read standard input line by line. Each line is one event. `id` is the event's number in HolyArrs's history: it only grows, survives restarts and stays the same when an event is sent again. Keep the highest `id` you handled and skip anything at or below it. `delivery` is unique per line.
+- `payload` has the title it is about (`movie`, `show` with `episodes`, or `artist` with `tracks`) and, for most events, `text` and `data`. Links in them read `[link]` and full paths of the server are cut to their last name.
+- Requests and reports carry their ids and the title only, never who asked, who decided or what anyone wrote.
+- Events from different things can arrive out of order. A plugin that reads too slowly loses lines (up to 256 wait); HolyArrs never waits for it, and lost lines are not sent again. Delivery is at most once: if the plugin or HolyArrs stops suddenly, lines written but not yet read can be lost, and catch-up may skip an event that arrived just before a newer one. Use the `id` to skip any line you have already handled.
+- **Catch-up:** when a plugin starts again (after a stop, an update or a HolyArrs restart), it first gets the events it missed, up to 1000, then the live ones. The very first start, and the first start after the owner approved other events, begin with what happens from then on. If more than 1000 were missed, a line `{"event":"missed","payload":{"after":<id>}}` follows the 1000: read what you need from scratch.
+- Standard input ends (EOF) when HolyArrs stops the plugin.
+- Plugins that list no events get nothing on standard input, as before.
+
+| Event | When |
+|---|---|
+| `library.add` | A title is added |
+| `library.delete` | A title, or some of its episodes, is deleted |
+| `library.import` | Files are placed in the Library |
+| `library.upgraded` | A file is replaced by a better one |
+| `library.rename` | Files get new names |
+| `library.artwork` | A title gets new cover art |
+| `library.subtitle` | A subtitle is saved or upgraded, or could not be |
+| `library.needs_decision` | Something needs the owner's decision |
+| `library.edited` | A title's details are changed by hand |
+| `library.refreshed` | A title's details are refreshed |
+| `library.moved` | A title moves to another Library folder |
+| `library.episodes_changed` | A show's episodes or an artist's albums are added or changed |
+| `library.adopted` | A folder found on disk is added to the Library |
+| `library.file_missing`, `library.file_back` | A file goes missing, or is back |
+| `download.grab` | A Release is sent to a Downloader |
+| `download.done` | A download finishes |
+| `download.failed` | A download fails |
+| `download.rejected` | A finished download is turned down at import |
+| `download.vanished` | A download disappears from its Downloader |
+| `search.done`, `search.failed` | A search finishes, or fails |
+| `search.release_held` | A Release is held back |
+| `request.made`, `request.approved`, `request.declined`, `request.available` | A request moves along (ids and title only) |
+| `report.made`, `report.fixed` | A problem is reported or fixed (ids, kind and title only) |
+| `system.health` | A health check breaks or recovers |
+| `system.media_server_updated` | A media server is told about new files |
+| `system.list_synced` | An Outside list is synced |
+| `system.folder_unreachable` | A Library folder can't be reached |
+| `system.disk_low` | An import was refused because the disk is too full |
+
+## Bot-check solver hook
+
+A plugin can open the bot check (Cloudflare, DDoS-Guard) that some sites put in front of their feed, for example by asking a FlareSolverr or Byparr the owner runs. HolyArrs runs no browser itself; with no such plugin, a Source behind a bot check stays **Blocked** as before.
+
+The plugin asks for the `sources.botcheck` action. The Plugins page shows it with the "Sees everything sent through it" warning, because it is handed the Source's page address, key included.
+
+The plugin polls for work with its token and answers each job:
+
+- `GET /api/v1/plugin-hooks/botcheck` waits up to 25 seconds and answers `200` with a job, or `204` when none came. Ask again.
+- `POST /api/v1/plugin-hooks/botcheck` with `{"job": "<id>", "data": <answer>}`, or `{"job": "<id>", "error": "<why>"}` when it could not pass the check. HolyArrs waits up to 75 seconds for the answer.
+
+A job has `op` `"open"` and this payload:
+
+```json
+{"url": "https://site.example/api?t=search&q=dune&apikey=...", "proxy": {"url": "socks5://vpn:1080", "username": "me", "password": "..."}}
+```
+
+`proxy` is the Source's own proxy, when it has one, so the page comes from the same address as every other call to that Source. Open `url` with a plain GET. The answer:
+
+```json
+{"url": "https://site.example/api?t=search&q=dune&apikey=...", "status": 200, "body": "<html>...</html>", "cookies": [{"name": "cf_clearance", "value": "..."}], "user_agent": "Mozilla/5.0 ..."}
+```
+
+`url` is where the browser ended, `body` the page as text (up to 16 MB). HolyArrs takes the feed back out of a browser page itself: JSON or text in a `<pre>`, and XML shown by Chrome's XML viewer.
+
+What HolyArrs checks, so a plugin can't widen what a Source reaches:
+
+- Only a plain GET that meets a bot check is handed over. A POST, a call with its own headers (a site sign-in cookie) and a plugin Source never are.
+- The page must be on the Source's own site, and the Source's address rule (local network or not, never cloud metadata addresses) is checked before the plugin is asked and again on `url`. Another site (`www.` aside), or a name that now leads somewhere the Source may not go, is refused and nothing is kept.
+- The cookies and User-Agent are kept per host and sent straight to the site on later calls, until the site checks again. Cookies that could break the header are left out.
+- A Source with a key, passkey or proxy password is only handed to the plugin it was saved with. Its pin is the plugin id plus the hosts it may reach, so installing another solver, or adding a host to it, needs the key typed again on the Source. A Source with no key needs nothing.
+- With more than one solver, the first by id serves.
+
+### A FlareSolverr plugin
+
+The FlareSolverr plugin ([holyarrs-flaresolverr](https://github.com/wozniakpawel/holyarrs-flaresolverr), listed in [HolyArrs-Plugins](https://github.com/HolyArrs/HolyArrs-Plugins)) does this; see [Get past bot checks with FlareSolverr](../downloads/flaresolverr.md). It needs one setting, the FlareSolverr address (such as `http://flaresolverr.home.arpa:8191`), and that host added by the owner on the Plugins page, since only hosts the owner adds may reach the LAN. For each job it sends FlareSolverr `POST /v1` with `{"cmd": "request.get", "url": <url>, "maxTimeout": 60000, "proxy": <proxy>}` and maps the answer's `solution` (`url`, `status`, `response`, `cookies`, `userAgent`) to the answer above. When FlareSolverr's `status` is not `"ok"`, it answers with `error` set to its `message`, any address taken out. It also answers with `error` when FlareSolverr does not answer (it then leaves FlareSolverr alone for 10 seconds, doubling up to 2 minutes), takes over 68 seconds, or ends on the check page still. It opens up to 3 pages at once, and when HolyArrs does not answer the poll it waits 1 second, doubling up to a minute.
+
+## Subtitle site hook
+
+A plugin can be a subtitle site that HolyArrs searches, scores and saves from like any other, for example one that writes subtitles from the video's audio with a Whisper server the owner runs.
+
+The plugin asks for the `sources.subtitles` action. The Plugins page shows it with the "Adds subtitles it makes beside your videos" warning, and offers **Also allow your own server** for it, so the owner can add their Whisper server. The owner then adds a subtitle site of kind **Plugin** with the address `plugin://<id>`.
+
+The plugin polls for work with its token and answers each job, as for the other hooks:
+
+- `GET /api/v1/plugin-hooks/subtitles` waits up to 25 seconds and answers `200` with a job, or `204` when none came. Ask again.
+- `POST /api/v1/plugin-hooks/subtitles` with `{"job": "<id>", "data": <answer>}`, or `{"job": "<id>", "error": "<why>"}`.
+
+Keep polling while you work on a job: a plugin that has not asked for work in 90 seconds is not a live site.
+
+### Search
+
+Op `"search"`. HolyArrs waits up to 30 seconds, since a search asks every site in turn. Only look here; make nothing.
+
+```json
+{"kind": "movie", "title": "Arrival", "year": 2016, "imdb": "tt2543164", "tmdb": "329865", "release_name": "Arrival.2016.1080p.BluRay.x264-GRP",
+ "languages": ["en", "fr"], "file_id": 4182, "folder": "movies", "path": "Arrival (2016)/Arrival (2016) 1080p BluRay.mkv"}
+```
+
+`folder` is the name of one of the plugin's own folders in its manifest, and `path` the video's place inside it, with forward slashes: open `HOLYARRS_PLUGIN_FOLDER_<FOLDER>` joined with `path`. Both are left out when the video is in none of its folders. The full path on the server and the file hash are never sent. Episodes also carry `season` and `episode`, and shows `tvdb`.
+
+The answer is a list of what the plugin can make, up to 20:
+
+```json
+[{"key": "track-2:en", "language": "en", "hearing_impaired": false, "forced": false, "format": "srt"}]
+```
+
+`key` is the plugin's own id for the offer, up to 200 characters, handed back unchanged; `language` a two-letter code. An empty list means nothing to offer.
+
+### Make
+
+Op `"make"`, when HolyArrs picks an offer. HolyArrs waits up to an hour, in a Job of its own, so a long transcription never holds up other searches.
+
+```json
+{"key": "track-2:en", "language": "en", "file_id": 4182, "folder": "movies", "path": "Arrival (2016)/Arrival (2016) 1080p BluRay.mkv"}
+```
+
+The answer is the file, up to 8 MB, base64 in `body`:
+
+```json
+{"format": "srt", "body": "MQowMDowMDowMSwwMDAgLS0+IC4uLg=="}
+```
+
+What HolyArrs does with it:
+
+- Every offer counts as machine-made (**Written from the audio**), whatever the plugin says. It is used only when no subtitle made by a person passes, scores at most 45, and a later search replaces it with a person's file. With the owner's translator set up and a subtitle to translate from, HolyArrs translates first.
+- The make link is the video's id, set by HolyArrs; a plugin can't point a make at another file.
+- Before it saves, HolyArrs reads the File again. A subtitle that arrived while the plugin worked wins, and the made file is dropped.
+- An `error` answer, or no answer within the hour, ends the Job for good: HolyArrs searches again without the plugin and leaves that language for a day. A plugin that stops or restarts mid-make (saving its settings restarts it), or isn't polling yet, is asked again about once a minute until it's back. After a day, HolyArrs stops asking for that make.
+- If HolyArrs restarts mid-make, the Job runs again by itself and the plugin is asked for the same `key` once it polls again. Keep finished files in the data folder by `key` and `file_id` for a while, so a second ask answers at once.
+- The site's **Downloads per day** caps how many made files HolyArrs takes. A make that found the plugin not running doesn't count.
+
+## The sandbox
+
+Plugins run only when HolyArrs runs on Linux, which includes the Docker image. Each running plugin gets:
+
+- Memory: up to 512 MB.
+- Processor: up to 1 CPU core.
+- Processes: up to 256.
+- Files: its own data folder, plus the folders the owner approved, read only or read and write as approved. A read-write folder can't get new symlinks, and a symlink in a folder that points outside it is not followed.
+- Network: only the listed websites, through the proxy. HolyArrs resolves each name itself, refuses addresses written as numbers, and refuses a name that points at a private, loopback or link-local address. UDP, raw sockets, listening sockets and io_uring are refused; only hosts the owner adds may reach the LAN. A plugin with no websites gets no network sockets at all.
+
+How the network lock works: a seccomp user-notify filter catches every `connect()`. HolyArrs opens its own socket to the plugin's proxy (or to the app's address, for a plugin handed it), puts it in place of the plugin's socket (`SECCOMP_IOCTL_NOTIF_ADDFD`) and reports success. The address the plugin passed is only read as a hint, so swapping it during the call changes nothing. This needs Linux 5.9 or newer and works in Docker's and Podman's default security profiles, rootless included, with no extra capabilities. Without it, plugins that list websites stay stopped unless the owner turns the network lock off on the Plugins page; UDP and raw sockets stay blocked even then.
+
+The memory, processor and process caps need cgroups v2 on the host. When the plugin stops, everything it started stops too.
+
+## Developer mode
+
+Developer mode lets you run a plugin you're building on your own server, without publishing or signing it.
+
+1. On the **Plugins** page, open **Add** (the + button), choose **Build with code**, and select **Turn on developer mode**. A banner stays on the page while it is on.
+2. Build your plugin for Linux on the server's CPU type, for example `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o plugin .`.
+3. Copy two files into `<config folder>/plugins/_dev/<plugin id>/`. In the Docker image the config folder is `/config`.
+   - `holyarrs-plugin.json`: the same file you will publish with. Its `id` must match the folder name.
+   - `plugin`: the built program.
+   Copy real files; links are refused.
+4. The plugin shows on the Plugins page with an **Unsigned** tag. Select **Install from folder**, then approve what it asks for, as for any plugin.
+5. After each new build, copy the file again and select **Reload**. Nothing needs a restart or a new version number.
+6. A plugin that lists `access.events` gets a **Send a test event** button while it runs. It sends one line for the first event it asks for, with `"test": true` in the payload and a made-up movie.
+
+What stays the same: the plugin runs in the same sandbox, reaches only the websites, folders and events you approved, and is checked against the program's hash at each start. What changes: it is not on the signed list, it never updates on its own, and it starts only while developer mode is on. Turning developer mode off stops every developer plugin.
+
+## Test versions
+
+A test version lets a few people try a plugin before everyone gets it. It is signed like a normal version but sits on separate test lists, so only people who ask for it see it.
+
+- To publish one, run the publish job with `--test` and a version such as `1.1.0-test.1`.
+- On the Plugins page, an owner opens the plugin and selects **Get test versions**. From then on, its update offers the newest test version when it is newer than the newest normal one. **Stop test versions** goes back to normal versions at the next update.
+- Apps before 1.3.1 never read the test lists.
+
+## How publishing works
+
+Plugins are served from `https://plugins.holyarrs.com`, the Cloudflare R2 bucket `holyarrs-plugins`. The `HolyArrs/HolyArrs-Plugins` repo holds the workflows that fill it. The bucket holds:
+
+- `plugins.json`: the signed list of every installable version for linux/amd64.
+- `plugins-linux-arm64.json` and `plugins-linux-arm-v7.json`: the same list for the other CPU types.
+- `blocklist.json`: the signed list of blocked versions, shared by every CPU type.
+- `plugins-test.json`, `plugins-test-linux-arm64.json` and `plugins-test-linux-arm-v7.json`: the signed lists of test versions, with their own counter. Only there after a `--test` publish.
+- `plugins/<id>/<version>/manifest.json` and `plugins/<id>/<version>/plugin` (linux/amd64), and `plugins/<id>/<version>/<platform>/...` for `linux-arm64` and `linux-arm-v7`.
+- `source/<id>/<version>.tar.xz`: the exact source each version was built from.
+
+Every version is built for the same CPU types as the app image. HolyArrs reads the list for the machine it runs on and installs that build. The amd64 files keep the first layout, so older apps still find them.
+
+Each list has a counter that goes up with every change; all the plugin lists of one run share the same counter. HolyArrs refuses a list older than one it has seen, and the plugin list names the oldest blocklist it accepts.
+
+The `publish.yml` workflow in `HolyArrs/HolyArrs-Plugins`:
+
+1. Checks out the app repo at a tag.
+2. Builds the plugin folder named in its catalog entry for linux/amd64, linux/arm64 and linux/arm/v7 (`publish.py build --src <dir> --out <dir>` does only this step, with nothing signed).
+3. Runs `deploy/release/plugins/publish.py`, which writes the manifest, adds the version to the list and raises the counter. It starts from the live lists, and refuses when the version already exists.
+4. Signs the lists with the signing key from the `plugin-signing` environment (it has no passphrase, so the run needs nobody), then runs `pluginkey check`, the same install check the app runs.
+5. Uploads the new files to R2, the version files first and the lists last. A file already on R2 is never overwritten.
+6. Fetches the live `plugins.json` and checks it again.
+
+`block.yml` adds a version to the blocklist the same way. To run either one, see [Publish plugins](releasing.md#publish-plugins). For the keys, see `docs/plugin-signing-key.md`.
+
+## Try it locally
+
+To run your own plugin, use [Developer mode](#developer-mode).
+
+To try the publishing job, `app/backend/tools/pluginkey/publishjob_test.go` runs the whole job with a throwaway key that has no passphrase, like the real one: first lists, two publishes, a test version, a block, a stale tree and a repeat publish.
+
+```sh
+cd app/backend
+go test ./tools/pluginkey/
+```
+
+You should see `ok`.
+
+## Related
+
+- [Plugins](../run/plugins.md)
+- [Releasing](releasing.md)

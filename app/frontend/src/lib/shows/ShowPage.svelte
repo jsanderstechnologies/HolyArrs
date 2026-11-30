@@ -1,6 +1,7 @@
 <script lang="ts">
 	import PersonText from '#lib/ui/PersonText.svelte';
 	import { serverWords } from '#lib/core/i18n/server-words.ts';
+	import { episodeNamed } from '#lib/core/episodes.ts';
 	// Show detail page: episodes by season, staff tools, requests and history.
 	import Button from '#lib/ui/Button.svelte';
 	import AskedByLine from '#lib/ui/AskedByLine.svelte';
@@ -11,7 +12,9 @@
 	import ActionButton from '#lib/ui/ActionButton.svelte';
 	import ActionMenu from '#lib/ui/ActionMenu.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
+	import IconButton from '#lib/ui/IconButton.svelte';
 	import StatusPill from '#lib/ui/StatusPill.svelte';
+	import Chip from '#lib/ui/Chip.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import TitleCast from '#lib/ui/TitleCast.svelte';
 	import TitleRows from '#lib/ui/TitleRows.svelte';
@@ -21,12 +24,13 @@
 	import TitleSection from '#lib/ui/TitleSection.svelte';
 	import '#lib/ui/title-page.css';
 	import { extrasIdOf } from '#lib/ui/library-art.ts';
-	import { RenamePreview, ShowDeleteDialog, ShowReleases, CopyControls, artName, crumbFor, qualityBadges, slotKind, staleWhileImporting, type ReleaseScope } from '../mediafiles/index.ts';
+	import { RenamePreview, ShowDeleteDialog, ShowReleases, CopyControls, artName, crumbFor, qualityBadges, saveHref, slotKind, staleWhileImporting, type ReleaseScope } from '../mediafiles/index.ts';
 	import { SubtitlePanel } from '../subtitles/index.ts';
 	import { groupDownloads, HistoryLine as CompactRow, isRoutine, NoDownloaderNote } from '../downloads/index.ts';
 	import ShowVersions from './ShowVersions.svelte';
 	import EpisodeList, { type EpisodeRow } from './EpisodeList.svelte';
 	import SeasonPicker from './SeasonPicker.svelte';
+	import { createNotSentWatch } from './not-sent.ts';
 	import {
 		detailsSources,
 		episodeLabel,
@@ -44,6 +48,7 @@
 		seasonWords,
 		searchWord,
 		showProgress,
+		slotKept,
 		packWindowValue,
 	} from './labels.ts';
 	import type { AskShowSheet } from './types.ts';
@@ -92,6 +97,9 @@
 	let scope = $state<ReleaseScope | null>(null);
 	let scopeJobs = $state<number[]>([]);
 	let searching = $state('');
+	const notSent = createNotSentWatch();
+	// Shows only episodes whose file is held but not good enough, so the search keeps going.
+	let belowOnly = $state(false);
 	// A season in the address bar wins until one is picked here.
 	const askedSeason = Number(page.url.searchParams.get('season'));
 	let picked = $state<number | null>(Number.isInteger(askedSeason) && askedSeason > 0 ? askedSeason : null);
@@ -149,7 +157,11 @@
 			clearTimeout(again);
 			again = setTimeout(() => void reload(), 400);
 		};
-		const offs = [live.on('slot', soon), live.on('download', soon)];
+		const told = (d: unknown) => {
+			const n = notSent.take(d);
+			if (n) toasts.push(t('shows.page.notSent', { name: n.name }), 'fail', n.reason ? { body: serverWords(n.reason) } : undefined);
+		};
+		const offs = [live.on('slot', soon), live.on('slot', told), live.on('download', soon)];
 		return () => {
 			clearTimeout(again);
 			offs.forEach((off) => off());
@@ -235,7 +247,8 @@
 		void loadHistory();
 	}
 
-	async function startSearch(key: string, body: Record<string, unknown>, done: string, list?: ReleaseScope) {
+	// `more` is the toast's second line and the season it opens on: a search toast names the show and opens its page, also later from the alerts list.
+	async function startSearch(key: string, body: Record<string, unknown>, done: string, list?: ReleaseScope, onStarted?: () => void, more: { body?: string; season?: number } = {}) {
 		searching = key;
 		try {
 			if (list) body.choose = false;
@@ -247,7 +260,9 @@
 				await tick();
 				scrollToStart(document.querySelector('[data-testid="show-releases"]'));
 			}
-			toasts.push(r.job_ids.length ? done : t('shows.page.nothingToSearch'), r.job_ids.length ? 'info' : 'ok');
+			if (r.job_ids.length) onStarted?.();
+			if (r.job_ids.length) toasts.push(done, 'info', { body: more.body, href: `/library/${title.id}${more.season != null ? `?season=${more.season}` : ''}` });
+			else toasts.push(t('shows.page.nothingToSearch'), 'ok');
 		} catch (e) {
 			toasts.push(t('shows.sheet.startSearchFailed'), 'fail', { body: message(e) });
 		} finally {
@@ -257,7 +272,7 @@
 	}
 
 	function searchShow() {
-		void startSearch('show', {}, t('shows.page.searchingAll'));
+		void startSearch('show', {}, t('shows.page.searchingNamed', { name: title.name }), undefined, undefined, { body: t('shows.page.searchingAll') });
 	}
 
 	function searchSeason(n: number, list = false) {
@@ -265,8 +280,10 @@
 		void startSearch(
 			`s${n}${list ? 'l' : ''}`,
 			{ season: n },
-			t('shows.page.searchingNamed', { name }),
-			list ? { label: name, query: `season=${n}` } : undefined
+			t('shows.page.searchingNamed', { name: title.name }),
+			list ? { label: name, query: `season=${n}` } : undefined,
+			undefined,
+			{ body: name, season: n }
 		);
 	}
 
@@ -278,8 +295,10 @@
 			`e${ep.id}${list ? 'l' : ''}`,
 			// A release list is only for the main Version.
 			!list && ep.slots.length > 1 ? { item_id: ep.id } : { slot_id: sl.id },
-			t('shows.page.searchingNamed', { name: code }),
-			list ? { label: code, query: `item_id=${ep.id}`, slotId: sl.id, slotState: sl.state } : undefined
+			t('shows.page.searchingNamed', { name: title.name }),
+			list ? { label: code, query: `item_id=${ep.id}`, slotId: sl.id, slotState: sl.state } : undefined,
+			list ? undefined : () => notSent.watch(ep.slots.length > 1 ? ep.slots.map((x) => x.id) : [sl.id], code),
+			{ body: episodeNamed(code, ep.name), season: ep.season }
 		);
 	}
 
@@ -307,7 +326,7 @@
 
 	async function loadSeason(n: number) {
 		try {
-			const r = await api.get<{ episodes: EpisodeView[] }>(`/titles/${title.id}/episodes?season=${n}`);
+			const r = await api.get<{ episodes: EpisodeView[] }>(`/titles/${title.id}/episodes?season=${n}${staff ? '&points=1' : ''}`);
 			episodes[n] = r.episodes;
 		} catch (e) {
 			loadErr = message(e);
@@ -327,6 +346,12 @@
 		if (ep.slots.some((x) => x.file_id)) items.push({ label: t('shows.sheet.subtitles'), icon: 'subtitle', onselect: () => openSubtitles(ep) });
 		items.push({ label: t('shows.tools.history'), icon: 'clock', href: to(`/downloads/history?title=${title.id}&episode=${ep.id}`) });
 		items.push({ label: t('shows.page.keepNamed', { name: code }), checked: ep.keep_up_to_date, disabled: busy === `e${ep.id}`, onselect: () => setEpisode(ep, !ep.keep_up_to_date) });
+		// With more than one Version, each one may want the episode or not on its own (a dubbed Version kept only for some episodes).
+		if (title.versions.length > 1)
+			for (const sl of ep.slots) {
+				const on = slotKept(ep, sl, title.versions);
+				items.push({ label: t('shows.page.keepNamed', { name: `${code} (${sl.version})` }), checked: on, disabled: busy === `e${ep.id}`, onselect: () => setEpisodeIn(ep, sl.version_id, !on) });
+			}
 		items.push({ kind: 'separator' }, { label: t('shows.tools.delete', { season: code }), icon: 'trash', destructive: true, onselect: () => deleter?.open({ episodeIds: [ep.id], label: code }) });
 		return items;
 	}
@@ -344,6 +369,21 @@
 			await reload();
 		} catch (e) {
 			toasts.push(t('shows.page.updateSeasonFailed'), 'fail', { body: message(e) });
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function setEpisodeIn(ep: EpisodeView, versionId: number, keep: boolean) {
+		busy = `e${ep.id}`;
+		try {
+			const r = await api.put<EpisodeView>(`/episodes/${ep.id}`, { keep_up_to_date: keep, version_id: versionId });
+			const list = episodes[ep.season];
+			const i = list?.findIndex((x) => x.id === ep.id) ?? -1;
+			const got = r.slots.find((x) => x.version_id === versionId);
+			if (list && i >= 0) list[i] = { ...list[i], slots: list[i].slots.map((x) => (x.version_id === versionId ? { ...x, keep_up_to_date: got?.keep_up_to_date } : x)) };
+		} catch (e) {
+			toasts.push(t('shows.sheet.updateFailed'), 'fail', { body: message(e) });
 		} finally {
 			busy = '';
 		}
@@ -427,8 +467,21 @@
 
 	const still = (ep: EpisodeView) => ep.still;
 	// Members only see a mark on episodes already in the Library.
+	// The saved flag, not a fresh score, so the filter matches what keeps searching.
+	const belowGoodEnough = (ep: EpisodeView) => ep.slots.some((x) => x.file_id && !x.good_enough);
+	const shownOf = (n: number): EpisodeView[] => {
+		const all = episodes[n] ?? [];
+		return belowOnly && all.some(belowGoodEnough) ? all.filter(belowGoodEnough) : all;
+	};
+	const pointsOf = (ep: EpisodeView): Pick<EpisodeRow, 'points' | 'pointsLabel'> => {
+		const sl = ep.slots.find((x) => x.points !== undefined);
+		if (!staff || !sl || sl.points === undefined) return {};
+		const need = sl.good_enough_points;
+		return need === undefined ? { points: String(sl.points) } : { points: `${sl.points}/${need}`, pointsLabel: t('shows.list.pointsOf', { n: sl.points, need }) };
+	};
 	const rowsOf = (n: number): EpisodeRow[] =>
-		(episodes[n] ?? []).map((ep) => ({
+		shownOf(n).map((ep) => ({
+			...pointsOf(ep),
 			key: ep.id,
 			number: order === 'aired' ? String(ep.episode) : episodeLabel(ep, order),
 			name: ep.name || t('shows.page.nameUnknown'),
@@ -506,13 +559,17 @@
 		<div class="season" data-testid="season">
 			<p class="xs muted" data-testid="season-line">{seasonLine(s)}{s.dropped ? ` · ${t('shows.page.noLongerListed')}` : ''}{#if staff && episodes[s.number] && seasonLooking(episodes[s.number])}{` · ${t('shows.page.looking', { n: seasonLooking(episodes[s.number]) })}`}{/if}{#if off}{` · ${off}`}{/if}</p>
 			{#if episodes[s.number]}
-				{@const eps = episodes[s.number]}
+				{@const eps = shownOf(s.number)}
+				{@const belowCount = staff ? episodes[s.number].filter(belowGoodEnough).length : 0}
+				{#if belowCount}<div class="ep-filter" data-testid="below-filter"><Chip label={t('shows.list.belowGoodEnough')} count={belowCount} selected={belowOnly} onclick={() => (belowOnly = !belowOnly)} /></div>{/if}
 				<EpisodeList rows={rowsOf(s.number)} fallback={title.backdrop ?? rich?.backdrop}>
 					{#snippet status(i: number)}
 						{@const main = mainSlot(eps[i])}
 						{#if staff && main}<StatusPill kind={slotKind(main.state)} label={eps[i].slots.length > 1 ? eps[i].slots.map((x) => `${x.version}: ${serverWords(x.state_label)}`).join(' · ') : serverWords(main.state_label)} testid="episode-state" />{/if}
 					{/snippet}
 					{#snippet action(i: number)}
+						{@const save = saveHref(title.id, eps[i].slots.find((x) => x.file_id)?.file_id)}
+						{#if save}<IconButton icon="download" size="sm" label={t('shows.page.saveToDevice')} href={save} data-testid="episode-save" />{/if}
 						{#if staff}<Menu label={t('shows.page.episodeActions', { name: episodeLabel(eps[i], order) })} items={episodeItems(eps[i])} width={250} />{/if}
 					{/snippet}
 					{#snippet after(i: number)}
@@ -697,6 +754,7 @@
 	.tp-progress { color: var(--text-muted); }
 	.episodes { display: flex; flex-direction: column; gap: 12px; }
 	.ep-why { margin: 2px 0 0; }
+	.ep-filter { margin: var(--s-2) 0 0; }
 	/* Native dialog styled as a modal card. */
 	.modal { width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; padding: var(--s-6); border: 0; border-radius: var(--r-modal); background: var(--surface-1); color: var(--text); box-shadow: var(--shadow-modal); }
 	.modal.wide { width: min(640px, calc(100vw - 32px)); }

@@ -12,6 +12,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/jobs"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/parts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/downloads"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
@@ -47,10 +48,15 @@ type StatusInput struct {
 	Checks  []domain.HealthCheck
 	States  []jobs.Status
 	Folders *int
-	Sources []NamedState
+	// HandsOff says hands-off mode is on: no Library folder is needed.
+	HandsOff bool
+	Sources  []NamedState
 	// SourcesNear are the words for Sources close to a search or pick limit.
 	SourcesNear []string
-	Downloaders []NamedState
+	// SourcesStranded is the line for titles no Source would search for
+	// because of tags (sources.Stranded), "" when there are none.
+	SourcesStranded string
+	Downloaders     []NamedState
 	// NewestBackup is the newest backup's time (RFC 3339), "" for none.
 	NewestBackup *string
 	// BackupsOff says the owner turned scheduled backups off: no backup
@@ -170,6 +176,9 @@ func SettingsStatus(in StatusInput) StatusAnswer {
 		for _, text := range in.SourcesNear {
 			add(StatusItem{"copies", "/settings/sources", text, "warning"}, "source-near:"+text)
 		}
+		if in.SourcesStranded != "" {
+			add(StatusItem{"copies", "/settings/sources", in.SourcesStranded, "warning"}, "source-stranded")
+		}
 	}
 	if in.Downloaders != nil {
 		known("/settings/downloaders")
@@ -227,7 +236,7 @@ func SettingsStatus(in StatusInput) StatusAnswer {
 		}
 	}
 	if in.Folders != nil {
-		if *in.Folders == 0 {
+		if *in.Folders == 0 && !in.HandsOff {
 			a.Unset["library"] = []string{"/settings/library-folders"}
 		}
 		known("/settings/library-folders")
@@ -374,10 +383,11 @@ func (a *StatusHandlers) statusInput(ctx context.Context, now time.Time) (Status
 	}
 	in.States = append(states, links...)
 	var folders int
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM library_folders").Scan(&folders); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM library_folders WHERE stand_in = 0").Scan(&folders); err != nil {
 		return in, err
 	}
 	in.Folders = &folders
+	in.HandsOff = parts.HandsOff(ctx, db)
 	srcs, err := database.Select[domain.Source](ctx, db, "sources", "1=1 ORDER BY priority, name")
 	if err != nil {
 		return in, err
@@ -400,9 +410,13 @@ func (a *StatusHandlers) statusInput(ctx context.Context, now time.Time) (Status
 			}
 		}
 	}
+	// A failed count says nothing rather than failing the whole status.
+	if _, text, err := sources.Stranded(ctx, a.Store); err == nil {
+		in.SourcesStranded = text
+	}
 	if a.Engine.SourcesOn != nil && !a.Engine.SourcesOn() {
 		// The Sources part is off: no Source needs a fix, and none is missing.
-		in.Sources, in.SourcesNear = nil, nil
+		in.Sources, in.SourcesNear, in.SourcesStranded = nil, nil, ""
 	}
 	dls, err := database.Select[domain.Downloader](ctx, db, "downloaders", "removed = 0 ORDER BY priority, name")
 	if err != nil {

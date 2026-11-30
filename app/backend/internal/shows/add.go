@@ -34,6 +34,8 @@ type ShowAddOptions struct {
 	SearchOnAdd bool `json:"search_on_add"`
 	// MoreVersions are extra wanted copies (for example 4K) next to the main one.
 	MoreVersions []library.VersionInput `json:"more_versions"`
+	// Tags go onto the show next to its Library folder's tags for new titles.
+	Tags []string `json:"tags"`
 	// MainFourK adds the main copy as the 4K copy, labelled 4K (a 4K ask).
 	MainFourK bool `json:"-"`
 	// WhyAdded records why the show was added (by_hand when empty).
@@ -76,6 +78,10 @@ func (e *ShowAlreadyAddedError) Error() string {
 // ErrShowNeverAdd says the show is on the Never-add list.
 var ErrShowNeverAdd = errors.New("this show is on the Never-add list")
 
+// ErrTVDBIDNeedsKey is a tvdb:<id> no keyless source knows: only TVDB
+// itself could look it up, and no TVDB key is set. It is a not-found.
+var ErrTVDBIDNeedsKey = fmt.Errorf("%w: TMDB and TVMaze have no show with this TheTVDB id. Add your own TheTVDB key in Settings to look it up on TheTVDB", metadata.ErrShowNotFound)
+
 // LookupShow finds one show by "<kind>:<id>" for the given details source.
 // The id may belong to another source (a TMDB id while adding with
 // TVMaze): that source is asked first for the show's other ids.
@@ -89,18 +95,56 @@ func (s *Service) LookupShow(ctx context.Context, id, source string) (metadata.S
 		return metadata.Show{}, err
 	}
 	ids := map[string]string{kind: v}
-	if kind != source {
-		if other, err := s.showSource(kind); err == nil {
-			if sh, err := other.Show(ctx, id); err == nil {
-				for k, x := range sh.IDs {
+	// Ask the id's own source, then TVMaze (no key needed) for a TVDB or
+	// IMDb id, for the show's other ids. The first show found this way is
+	// kept: when the chosen source has no link for the id, that show is
+	// used instead of finding nothing (as Sonarr does).
+	var found metadata.Show
+	var helperErr error
+	noKey := false // TVDB itself was skipped for want of a key
+	helpers := []string{kind}
+	if kind == "tvdb" || kind == "imdb" {
+		helpers = append(helpers, "tvmaze")
+	}
+	for _, h := range helpers {
+		if h == source {
+			continue
+		}
+		other, err := s.showSource(h)
+		if err != nil || other == nil {
+			continue
+		}
+		sh, err := other.Show(ctx, id)
+		switch {
+		case err == nil:
+			for k, x := range sh.IDs {
+				if ids[k] == "" {
 					ids[k] = x
 				}
-			} else if !errors.Is(err, metadata.ErrShowNotFound) && !errors.Is(err, metadata.ErrNoTVDBKey) {
-				return metadata.Show{}, err
+			}
+			if found.Source == "" {
+				found = sh
+			}
+		case errors.Is(err, metadata.ErrNoTVDBKey):
+			noKey = noKey || h == "tvdb"
+		case errors.Is(err, metadata.ErrShowNotFound):
+		default:
+			if helperErr == nil {
+				helperErr = err
 			}
 		}
 	}
 	sh, err := lookupShow(ctx, p, source, ids)
+	if errors.Is(err, metadata.ErrShowNotFound) {
+		switch {
+		case found.Source != "":
+			sh, err = found, nil
+		case helperErr != nil:
+			return metadata.Show{}, helperErr
+		case noKey:
+			return metadata.Show{}, ErrTVDBIDNeedsKey
+		}
+	}
 	if err != nil {
 		return sh, err
 	}
@@ -176,25 +220,11 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 	// up to date: nothing is searched while its files wait to be placed.
 	keep := (opt.KeepUpToDate == nil || *opt.KeepUpToDate) && !opt.SeasonsDiffer
 
-	var lf mediafiles.LibraryFolder
-	if opt.LibraryFolderID == 0 {
-		fs, err := database.Select[mediafiles.LibraryFolder](ctx, db, "library_folders", "kind = 'show' ORDER BY id LIMIT 1")
-		if err != nil {
-			return 0, 0, err
-		}
-		if len(fs) == 0 {
-			return 0, 0, library.ErrNoShowFolder
-		}
-		lf = fs[0]
-	} else if err := database.Get(ctx, db, "library_folders", opt.LibraryFolderID, &lf); errors.Is(err, database.ErrNotFound) {
-		return 0, 0, library.ErrNoShowFolder
-	} else if err != nil {
+	lf, hands, err := library.TitleFolder(ctx, s.Store, opt.LibraryFolderID, "show", by)
+	if err != nil {
 		return 0, 0, err
 	}
-	if lf.Kind != "show" {
-		return 0, 0, library.ErrNotShowFolder
-	}
-	if h := library.CheckFolder(lf.Path, s.DownloadFolders(ctx)); !h.Usable() {
+	if h := library.CheckUse(lf, s.DownloadFolders(ctx)); !hands && !h.Usable() {
 		return 0, 0, &library.FolderError{Health: h}
 	}
 	if len(opt.MoreVersions) > 5 {
@@ -214,6 +244,11 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 	if err != nil {
 		return 0, 0, err
 	}
+	if sh.Source != "" && sh.Source != opt.Source && metadata.ValidShowSource(sh.Source) {
+		// The chosen source has no link for this id: the show comes from
+		// the source that knows it, and stays with it on refresh.
+		opt.Source = sh.Source
+	}
 	s.addAirTimes(ctx, &sh)
 	s.fixCopiedTMDB(ctx, &sh)
 	aliases := s.AnimeAliases(ctx, "show", sh.IDs["tmdb"], sh.Name)
@@ -230,6 +265,7 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 			}
 		}
 		opt.Adopt.SeasonsDiffer = opt.SeasonsDiffer
+		opt.Adopt.inspected = inspectAdoptFiles(opt.Adopt.LibraryPath, adoptFiles)
 	}
 	now := s.Clock()
 	var t mediafiles.Title
@@ -263,9 +299,12 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 			from = &f
 			opt.NewSeasons = "all" // new seasons air later: wanted
 		}
+		if lf.LookOnly {
+			keep = false // look-only: never searched
+		}
 		t = mediafiles.Title{Kind: "show", Aliases: aliases, MetadataSource: opt.Source, EpisodeOrder: &order, KeepUpToDate: keep,
 			NewPartsPolicy: opt.NewSeasons, ReleaseGate: library.GateReleased, MusicTypes: []string{}, WhyAdded: opt.WhyAdded, Artwork: []string{},
-			State: "active", GateDriver: "none", SeasonChoice: &choice, FutureFrom: from, RefreshedAt: &now, Tags: library.TagsFromFolder(lf)}
+			State: "active", GateDriver: "none", SeasonChoice: &choice, FutureFrom: from, RefreshedAt: &now, Tags: library.TitleTags(lf, opt.Tags)}
 		applyShow(&t, sh)
 		if _, err := database.Insert(tx, "titles", &t, by); err != nil {
 			return err
@@ -279,25 +318,26 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 		if t.Year != nil {
 			year = *t.Year
 		}
-		folder := mediafiles.ShowFolder(ns, mediafiles.NameFacts{Title: t.Name, Year: year, TMDB: t.SourceIDs["tmdb"], IMDB: t.SourceIDs["imdb"]})
+		folder := mediafiles.ShowFolderIn(ns, mediafiles.NameFacts{Title: t.Name, Year: year, TMDB: t.SourceIDs["tmdb"], TVDB: t.SourceIDs["tvdb"], IMDB: t.SourceIDs["imdb"]})
 		if opt.Adopt != nil {
 			folder = opt.Adopt.FolderName
 		} else {
 			// A folder for this show already on disk under a slightly different
 			// name is used as is, so the scan after the add finds its files.
+			fold := library.FoldsCase(lf.Path)
 			taken := map[string]bool{}
 			if rows, err := tx.QueryContext(ctx, "SELECT folder_name FROM versions WHERE library_folder_id = ?", lf.ID); err == nil {
 				for rows.Next() {
 					var n string
 					if rows.Scan(&n) == nil {
-						taken[strings.ToLower(n)] = true
+						taken[library.FolderKey(n, fold)] = true
 					}
 				}
 				rows.Close()
 			}
-			folder = library.ExistingFolder(lf.Path, folder, t.Name, year, func(d string) bool { return taken[strings.ToLower(d)] })
+			folder = library.FindFolder(lf.Path, folder, library.TitleFacts(&t, year), func(d string) bool { return taken[library.FolderKey(d, fold)] })
 		}
-		v := &mediafiles.Version{TitleID: t.ID, Label: library.MainLabel(opt.MainFourK), PickRulesID: prID, LibraryFolderID: lf.ID, FolderName: folder, KeepUpToDate: keep, IsMain: true, FourK: opt.MainFourK}
+		v := &mediafiles.Version{TitleID: t.ID, Label: library.MainLabel(opt.MainFourK), PickRulesID: prID, LibraryFolderID: lf.ID, FolderName: folder, KeepUpToDate: keep, IsMain: true, FourK: opt.MainFourK, AudioLanguages: library.NewTitleAudio(&lf, opt.Adopt != nil)}
 		if _, err := database.Insert(tx, "versions", v, by); err != nil {
 			return err
 		}
@@ -369,11 +409,12 @@ type SeasonVersion struct{ PartID, VersionID int64 }
 
 // ShowSeasonsToSearch lists, for a whole-show search, every season with an
 // episode kept up to date that is looking for a copy, in a show and
-// Version kept up to date.
+// Version kept up to date, or with a Slot that wants its episode itself.
 func ShowSeasonsToSearch(ctx context.Context, db database.Lister, titleID int64) ([]SeasonVersion, error) {
 	rows, err := db.QueryContext(ctx, `SELECT DISTINCT p.id, s.version_id FROM parts p JOIN items i ON i.part_id = p.id JOIN slots s ON s.item_id = i.id
 		JOIN titles t ON t.id = p.title_id JOIN versions v ON v.id = s.version_id
-		WHERE p.title_id = ? AND t.keep_up_to_date = 1 AND v.keep_up_to_date = 1 AND p.keep_up_to_date = 1 AND i.keep_up_to_date = 1 AND i.dropped_at IS NULL
+		WHERE p.title_id = ? AND t.keep_up_to_date = 1 AND COALESCE(s.keep_up_to_date, v.keep_up_to_date = 1 AND p.keep_up_to_date = 1 AND i.keep_up_to_date = 1) = 1
+		AND i.dropped_at IS NULL
 		AND s.state IN ('wanted', 'better_wanted', 'failed', 'rejected', 'stalled') ORDER BY p.number, s.version_id`, titleID)
 	if err != nil {
 		return nil, err
@@ -556,22 +597,68 @@ func (s *Service) SetEpisode(ctx context.Context, itemID int64, keep bool, by do
 	return it, nil
 }
 
+// SetEpisodeInVersion makes one Version's own choice for an episode: keep
+// true wants it in that Version whatever the episode and the Version say,
+// false leaves it out there, nil follows them again. The other Versions
+// are not changed, so a dubbed Version that is not kept up to date can
+// want only the episodes asked for in it.
+func (s *Service) SetEpisodeInVersion(ctx context.Context, itemID, versionID int64, keep *bool, by domain.Actor) (mediafiles.Item, mediafiles.Slot, mediafiles.Version, error) {
+	var it mediafiles.Item
+	var sl mediafiles.Slot
+	var v mediafiles.Version
+	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := database.Get(ctx, tx, "items", itemID, &it); err != nil {
+			return err
+		}
+		if it.Kind != "episode" {
+			return database.ErrNotFound
+		}
+		if err := database.Get(ctx, tx, "versions", versionID, &v); err != nil {
+			return err
+		}
+		slots, err := database.Select[mediafiles.Slot](ctx, tx, "slots", "item_id = ? AND version_id = ?", itemID, versionID)
+		if err != nil {
+			return err
+		}
+		if len(slots) == 0 {
+			return database.ErrNotFound
+		}
+		sl = slots[0]
+		sl.KeepUpToDate = keep
+		return database.Update(tx, "slots", &sl, by)
+	})
+	if err != nil {
+		return it, sl, v, err
+	}
+	var name string
+	_ = s.Store.Read().QueryRowContext(ctx, "SELECT name FROM titles WHERE id = ?", it.TitleID).Scan(&name)
+	// The episode line of SetEpisode, with the Version beside the episode and what the Slot now does.
+	label := fmt.Sprintf("S%02dE%02d (%s)", library.Deref(it.Numbers.Season), library.Deref(it.Numbers.Episode), v.Label)
+	word := map[bool]string{true: "on", false: "off"}[mediafiles.SlotKept(sl, it.KeepUpToDate, v.KeepUpToDate)]
+	s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventSeasonChanged, TitleID: &it.TitleID,
+		Summary: fmt.Sprintf("%s %s: Keep up to date %s", name, label, word), Data: map[string]any{"item_id": it.ID, "version_id": v.ID, "keep_up_to_date": keep},
+		GroupKey: library.GroupKey(it.TitleID)})
+	return it, sl, v, nil
+}
+
 // SeasonSummary is one season of a show with its episode counts.
 type SeasonSummary struct {
-	Number       int        `json:"number"`
-	Name         string     `json:"name"`
-	KeepUpToDate bool       `json:"keep_up_to_date"`
-	Episodes     int        `json:"episodes"`
-	Aired        int        `json:"aired"`
-	InLibrary    int        `json:"in_library"`    // episodes with a file in the main Version
-	Missing      int        `json:"missing"`       // aired, kept up to date, no file yet
-	BetterWanted int        `json:"better_wanted"` // in the Library, a better copy is sought
-	NotOutYet    int        `json:"not_out_yet"`
-	Downloading  int        `json:"downloading"` // a Downloader took a copy (downloading, stalled, importing)
-	Failed       int        `json:"failed"`      // the download failed or its import needs a decision
-	NextAirDate  *time.Time `json:"next_air_date,omitempty"`
-	NextAirDay   string     `json:"next_air_day,omitempty"` // the show's own air day of that episode
-	Dropped      bool       `json:"dropped,omitempty"`
+	Issues       []StatusIssue `json:"-"`
+	Number       int           `json:"number"`
+	Name         string        `json:"name"`
+	KeepUpToDate bool          `json:"keep_up_to_date"`
+	Episodes     int           `json:"episodes"`
+	Aired        int           `json:"aired"`
+	InLibrary    int           `json:"in_library"`    // episodes with a file in the main Version
+	Missing      int           `json:"missing"`       // aired, kept up to date, no file yet
+	BetterWanted int           `json:"better_wanted"` // in the Library, a better copy is sought
+	NotOutYet    int           `json:"not_out_yet"`
+	Kept         int           `json:"kept"`        // episodes whose own Keep up to date switch is on
+	Downloading  int           `json:"downloading"` // a Downloader took a copy (downloading, stalled, importing)
+	Failed       int           `json:"failed"`      // the download failed or its import needs a decision
+	NextAirDate  *time.Time    `json:"next_air_date,omitempty"`
+	NextAirDay   string        `json:"next_air_day,omitempty"` // the show's own air day of that episode
+	Dropped      bool          `json:"dropped,omitempty"`
 }
 
 // Seasons summarises a show's seasons from its episodes and the main
@@ -598,7 +685,7 @@ func Seasons(ctx context.Context, db database.Lister, titleID int64, now time.Ti
 	}
 	// One query for every season of the show instead of one per season. The
 	// main Version is looked up once (by the show's id), not once per episode.
-	rows, err := db.QueryContext(ctx, `SELECT i.part_id, i.air_date, COALESCE(i.air_day, ''), i.keep_up_to_date, COALESCE(s.state, ''), s.file_id IS NOT NULL FROM items i
+	rows, err := db.QueryContext(ctx, `SELECT i.part_id, i.air_date, COALESCE(i.air_day, ''), i.keep_up_to_date, COALESCE(s.state, ''), s.file_id IS NOT NULL, COALESCE(s.last_reason, '') FROM items i
 		LEFT JOIN slots s ON s.item_id = i.id AND s.version_id = (SELECT id FROM versions WHERE title_id = ? ORDER BY is_main DESC, id LIMIT 1)
 		WHERE i.part_id IN (SELECT id FROM parts WHERE title_id = ? AND kind = 'season')`, titleID, titleID)
 	if err != nil {
@@ -610,9 +697,9 @@ func Seasons(ctx context.Context, db database.Lister, titleID int64, now time.Ti
 		var air sql.NullString
 		var day string
 		var keep bool
-		var state string
+		var state, reason string
 		var hasFile bool
-		if err := rows.Scan(&part, &air, &day, &keep, &state, &hasFile); err != nil {
+		if err := rows.Scan(&part, &air, &day, &keep, &state, &hasFile, &reason); err != nil {
 			return nil, err
 		}
 		idx, ok := index[part]
@@ -620,6 +707,7 @@ func Seasons(ctx context.Context, db database.Lister, titleID int64, now time.Ti
 			continue
 		}
 		out[idx].tally(air, day, keep, state, hasFile, now)
+		out[idx].Issues = addStatusIssue(out[idx].Issues, state, reason)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -633,6 +721,9 @@ func Seasons(ctx context.Context, db database.Lister, titleID int64, now time.Ti
 // says (a search or a better copy on the way, an air time later today).
 func (ss *SeasonSummary) tally(air sql.NullString, day string, keep bool, state string, hasFile bool, now time.Time) {
 	ss.Episodes++
+	if keep {
+		ss.Kept++
+	}
 	aired := false
 	if air.Valid {
 		if at, err := time.Parse(database.TimeLayout, air.String); err == nil {

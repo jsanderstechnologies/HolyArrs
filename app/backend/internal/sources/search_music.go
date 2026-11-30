@@ -113,7 +113,7 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 			looking = append(looking, t)
 		}
 	}
-	result := map[string]any{"album": part.Name, "version_id": ver.ID}
+	result := map[string]any{"album": part.Name, "version_id": ver.ID, "pick_rules_id": ver.PickRulesID}
 	if len(looking) == 0 {
 		result["skipped"] = "no track of " + part.Name + " is looking for a copy"
 		r.SetResult(result)
@@ -183,6 +183,7 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 		return errors.New(reason)
 	}
 	all := dedupe(fs)
+	s.realSeeders(ctx, all)
 	rels, vs := s.judgeAlbum(ctx, set, all, hand, skipGate, s.musicRules(ctx))
 	now := time.Now().UTC()
 	var picks []showPick
@@ -344,7 +345,7 @@ func (s *Searcher) loadAlbum(ctx context.Context, ti mediafiles.Title, ver media
 		}
 		t.kept = it.KeepUpToDate && albumKept && ver.KeepUpToDate && ti.KeepUpToDate
 		if t.sl != nil {
-			t.cur = currentOf(ctx, db, *t.sl, set.pr)
+			t.cur = currentOf(ctx, db, ti, *t.sl, set.pr)
 		}
 		set.tracks = append(set.tracks, t)
 	}
@@ -377,8 +378,8 @@ func (s *Searcher) judgeAlbum(ctx context.Context, set albumSet, all []found, ha
 	rels := make([]mediafiles.ReleaseFacts, len(all))
 	vs := make([]mediafiles.Verdict, len(all))
 	for i, f := range all {
-		p := releasename.Parse(f.item.Title, releasename.Hints{Size: f.item.Size, Music: true})
-		rels[i] = mediafiles.ReleaseFacts{Name: f.item.Title, Parse: p, Size: f.item.Size, Protocol: f.item.Protocol, Seeders: f.item.Seeders,
+		p := parseItem(f.item, releasename.Hints{Size: f.item.Size, Music: true, MultiLanguages: f.src.MultiLanguages, NoLanguage: f.src.NoLanguageLanguages})
+		rels[i] = mediafiles.ReleaseFacts{Name: f.item.Title, Parse: p, Size: f.item.Size, Protocol: f.item.Protocol, Seeders: f.item.Seeders, ClaimedSeeders: f.item.ClaimedSeeders,
 			PublishedAt: f.item.Published, InfoHash: f.item.InfoHash, SourcePriority: f.src.Priority, Dangerous: bad.has(listingHash(f.item.InfoHash, f.item.Link), f.item.Title)}
 		ss := mediafiles.SlotSet{Match: mediafiles.MatchRelease(p, []mediafiles.TitleRef{tref}), MinSeeders: f.src.MinSeeders, HandSearch: hand, Listing: set.listing, SkipGate: skipGate, Out: true,
 			OutSince: outSince, Checks: checks}
@@ -387,6 +388,7 @@ func (s *Searcher) judgeAlbum(ctx context.Context, set albumSet, all []found, ha
 		}
 		vs[i] = mediafiles.Judge(rels[i], ss, set.pr.Body)
 	}
+	s.holdStalled(ctx, rels, vs, hand, time.Now())
 	mediafiles.Rank(rels, vs, set.pr.Body)
 	return rels, vs
 }
@@ -432,6 +434,10 @@ func (set albumSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, f
 	}
 	if len(m.Discs) > 0 && len(covered) < len(set.tracks) {
 		add("disc", "warn", fmt.Sprintf("holds disc %s only (%d of %d tracks)", joinInts(m.Discs), len(covered), len(set.tracks)))
+	}
+	// A Newznab "files" count is not the number of files a usenet release holds (one gave 5 for an album of 14 files), so with no file list the count is not checked.
+	if rel.Protocol == "usenet" && len(rel.Files) == 0 {
+		files = 0
 	}
 	if files > 0 || len(rel.Files) > 0 {
 		files = trackFiles(rel.Files, files, rules.extraFiles)

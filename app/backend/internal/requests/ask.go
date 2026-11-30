@@ -15,6 +15,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/alerts"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediaservers"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
@@ -34,12 +35,15 @@ var (
 )
 
 // InLibraryError says the movie (or the asked-for seasons of a show) is
-// already in the Library.
+// already in the Library, or on a media server whose library counts as
+// owned (Server).
 type InLibraryError struct {
 	TitleID int64
 	Ready   bool // a file is there (for a show: every aired episode asked for)
 	Show    bool
 	Music   bool // an artist (every track of the albums asked for)
+	// Server names the media server that already has it (TitleID may be 0).
+	Server string
 }
 
 // Error says in plain words what is already in the Library.
@@ -47,6 +51,12 @@ func (e *InLibraryError) Error() string {
 	what := "this movie is"
 	if e.Show {
 		what = "this show (the seasons you asked for) is"
+	}
+	if e.Server != "" {
+		if e.Show {
+			what = "this show is"
+		}
+		return what + " already on " + e.Server + ", ready to watch"
 	}
 	if e.Music {
 		what = "this artist (the albums you asked for) is"
@@ -148,6 +158,15 @@ type Service struct {
 	// PrefetchParts stores an ask's episode and song lists in the
 	// background when it is asked for (off in tests).
 	PrefetchParts bool
+	// Watch reads where a title streams (the metadata server when nil).
+	Watch func(ctx context.Context, kind, tmdbID string) (map[string][]metadata.WatchService, error)
+	// AnimeMap reads the anime ID mapping of a title (by tmdb_tv or
+	// tmdb_movie); nil tells anime by genre and original language alone.
+	AnimeMap func(ctx context.Context, by, id string) (metadata.AnimeMap, error)
+	// CleanupWait makes StartCleanup wait for the check to end (tests).
+	CleanupWait bool
+
+	cleanup streamingCleanup
 
 	fill     askFill
 	sendMu   sync.Mutex
@@ -170,6 +189,10 @@ type Person struct {
 	// AutoApproveFourK lets their 4K asks be approved straight away too
 	// (with AutoApprove); without it a 4K ask waits for staff.
 	AutoApproveFourK bool
+	// NoFourK: they may not ask for 4K (no ask_four_k permission). The 4K
+	// line is not offered to them and a 4K ask is refused. Kept as a "no"
+	// so a Person with nothing set (the owner, tests) may still ask.
+	NoFourK bool
 	// Owner marks the owner, whose asks also follow the owner switch in
 	// the Request settings.
 	Owner   bool
@@ -473,6 +496,9 @@ func openAskConflict(err error) bool {
 func (s *Service) ask(ctx context.Context, p Person, tmdbID string, q QualityLine, retried bool) (Result, error) {
 	db := s.Store.Read()
 	fourK := q.ID == QualityFourK
+	if fourK && p.NoFourK {
+		return Result{}, ErrQualityNotOffered
+	}
 	tmdbID = strings.TrimSpace(tmdbID)
 	if p.MaxRating != "" {
 		// Checked first, so a Kid neither joins an open ask nor learns that
@@ -518,6 +544,14 @@ func (s *Service) ask(ctx context.Context, p Person, tmdbID string, q QualityLin
 			return Result{}, &InLibraryError{TitleID: tid, Ready: n > 0}
 		}
 	}
+	if !fourK {
+		// A library counted as owned has it, though HolyArrs has no file.
+		if on, err := mediaservers.OwnedOn(ctx, db, "movie", map[string]string{"tmdb": tmdbID}); err != nil {
+			return Result{}, err
+		} else if len(on) > 0 {
+			return Result{}, &InLibraryError{Ready: true, Server: on[0]}
+		}
+	}
 	if never, err := library.OnNeverAdd(ctx, db, tmdbID); err != nil {
 		return Result{}, err
 	} else if never {
@@ -544,7 +578,7 @@ func (s *Service) ask(ctx context.Context, p Person, tmdbID string, q QualityLin
 		if err := s.checkLimit(ctx, tx, p, KindMovies); err != nil {
 			return err
 		}
-		if _, err := database.Insert(tx, "asks", &a, p.actor()); err != nil {
+		if _, err := database.Insert(tx, "asks", viaPlugin(ctx, &a), p.actor()); err != nil {
 			return err
 		}
 		_, err = tx.Exec(askSQL3, a.ID, p.UserID, database.FormatTime(now))
@@ -600,4 +634,10 @@ func (s *Service) join(ctx context.Context, p Person, id int64) (Result, error) 
 	}
 	s.changed(ctx, a.ID)
 	return Result{Ask: a, Joined: true}, nil
+}
+
+// viaPlugin marks a with the plugin that made it, when one did.
+func viaPlugin(ctx context.Context, a *domain.Ask) *domain.Ask {
+	a.ViaPlugin = database.ViaPlugin(ctx)
+	return a
 }

@@ -3,6 +3,7 @@
 export type Bucket = { value: string; titles: number; files: number; bytes: number };
 export type KindStats = { kind: string; titles: number; files: number; bytes: number; facts: Record<string, Bucket[]> };
 export type WatchedPerson = {
+	key: string;
 	server: string;
 	server_kind: string;
 	name: string;
@@ -30,7 +31,7 @@ const names: Record<string, Record<string, string>> = {
 };
 
 export function valueLabel(fact: string, value: string, t: T): string {
-	if (value === 'other' || value === 'unchecked' || value === 'unknown') return t('library.stats.value.' + value);
+	if (value === 'other' || value === 'unchecked' || value === 'unknown' || value === 'unsupported') return t('library.stats.value.' + value);
 	return names[fact]?.[value] ?? value;
 }
 

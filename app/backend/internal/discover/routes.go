@@ -100,9 +100,12 @@ type Handlers struct {
 // ItemView is one discover item with what the Library knows of it.
 type ItemView struct {
 	metadata.DiscoverItem
-	InLibrary bool               `json:"in_library"`
-	TitleID   int64              `json:"title_id,omitempty"`
-	Ask       *requests.AskBrief `json:"ask"`
+	InLibrary bool  `json:"in_library"`
+	TitleID   int64 `json:"title_id,omitempty"`
+	// OwnedOn names the media servers holding the title in a library
+	// counted as owned (HolyArrs need not have the files).
+	OwnedOn []string           `json:"owned_on,omitempty"`
+	Ask     *requests.AskBrief `json:"ask"`
 	// Fresh is the card's one freshness strip (New Episode, Top 10...).
 	Fresh *engine.Fresh `json:"fresh,omitempty"`
 	// TrailerKey is the title's YouTube trailer when HolyArrs already knows
@@ -131,6 +134,7 @@ func (h *Handlers) Routes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/v1/explore/head", h.exploreHead)
 	m.HandleFunc("GET /api/v1/explore/tail", h.exploreTail)
 	m.HandleFunc("POST /api/v1/explore/counts", h.exploreCounts)
+	m.HandleFunc("GET /api/v1/explore/row-stats", h.exploreRowStats)
 	m.HandleFunc("GET /api/v1/explore/new", h.exploreNew)
 	m.HandleFunc("GET /api/v1/explore/new/services", h.exploreNewServices)
 	m.HandleFunc("GET /api/v1/explore/new/service", h.exploreNewService)

@@ -12,6 +12,8 @@ export interface DownloaderHealth {
 export interface PathMap {
 	theirs: string;
 	ours: string;
+	/** Place a symlink in the Library instead of copying (mounted streaming drives). */
+	link?: boolean;
 }
 
 // samePathPair says both sides of a path pair name the same folder (a
@@ -31,8 +33,9 @@ export function samePathPair(p: PathMap): boolean {
 export interface DownloaderView {
 	id: number;
 	name: string;
-	kind: 'qbittorrent' | 'sabnzbd' | 'transmission' | 'nzbget' | 'deluge' | 'rtorrent' | 'aria2' | 'premiumize';
-	protocol: 'torrent' | 'usenet';
+	kind: 'qbittorrent' | 'sabnzbd' | 'transmission' | 'nzbget' | 'deluge' | 'rtorrent' | 'aria2' | 'premiumize' | 'plugin-torrent' | 'plugin-usenet' | 'plugin';
+	/** torrent, usenet, or (kind plugin) a download type the plugin brings, such as soulseek. */
+	protocol: string;
 	url: string;
 	username: string;
 	secret: string;
@@ -54,6 +57,12 @@ export interface DownloaderView {
 	after_seeding?: SeedingChoice;
 	/** qBittorrent only: a torrent moves to this category once imported; empty keeps it. */
 	category_after_import?: string;
+	after_import_per_type?: boolean;
+	category_after_import_movies?: string;
+	category_after_import_shows?: string;
+	category_after_import_music?: string;
+	/** Usenet only: an imported job and its files leave the Downloader. On by default. */
+	clear_finished?: boolean;
 	/** Shows and changes only items in this Downloader's own categories. */
 	own_only?: boolean;
 	health: DownloaderHealth;
@@ -126,7 +135,12 @@ export interface DownloaderForm {
 	seed_hours: number | '' | null;
 	seed_delete_files: boolean;
 	category_after_import: string;
+	after_import_mode: 'off' | 'single' | 'type';
+	category_after_import_movies: string;
+	category_after_import_shows: string;
+	category_after_import_music: string;
 	own_only: boolean;
+	clear_finished: boolean;
 }
 
 export interface RemoveChoice {
@@ -159,7 +173,16 @@ export const kindWords: Record<DownloaderView['kind'], string> = {
 	deluge: 'Deluge',
 	rtorrent: 'rTorrent',
 	aria2: 'aria2',
-	premiumize: 'Premiumize.me'
+	premiumize: 'Premiumize.me',
+	get 'plugin-torrent'() {
+		return t('settings.downloaders.pluginKind');
+	},
+	get 'plugin-usenet'() {
+		return t('settings.downloaders.pluginKind');
+	},
+	get plugin() {
+		return t('settings.downloaders.pluginKind');
+	}
 };
 
 const stateKeys: Record<DownloaderHealth['state'], string> = {
@@ -229,7 +252,12 @@ export function emptyForm(kind: DownloaderView['kind'] = 'qbittorrent'): Downloa
 		seed_hours: '',
 		seed_delete_files: false,
 		category_after_import: '',
-		own_only: false
+		after_import_mode: 'off',
+		category_after_import_movies: '',
+		category_after_import_shows: '',
+		category_after_import_music: '',
+		own_only: false,
+		clear_finished: true
 	};
 }
 
@@ -255,8 +283,23 @@ export function formFrom(d: DownloaderView): DownloaderForm {
 		seed_hours: d.after_seeding?.minutes ? Math.round((d.after_seeding.minutes / 60) * 100) / 100 : '',
 		seed_delete_files: !!d.after_seeding?.delete_files,
 		category_after_import: d.category_after_import ?? '',
-		own_only: !!d.own_only
+		after_import_mode: d.after_import_per_type ? 'type' : d.category_after_import ? 'single' : 'off',
+		category_after_import_movies: d.category_after_import_movies ?? '',
+		category_after_import_shows: d.category_after_import_shows ?? '',
+		category_after_import_music: d.category_after_import_music ?? '',
+		own_only: !!d.own_only,
+		clear_finished: d.clear_finished !== false
 	};
+}
+
+/** Whether the form holds changes not saved to d yet. */
+export function formChanged(f: DownloaderForm, d: DownloaderView): boolean {
+	return JSON.stringify(formBody(f)) !== JSON.stringify(formBody(formFrom(d)));
+}
+
+/** What Test in the Change form sends: the typed values when they differ from d, tested without saving; nothing tests d as saved. */
+export function testBody(f: DownloaderForm, d: DownloaderView): Record<string, unknown> | undefined {
+	return formChanged(f, d) ? formBody(f) : undefined;
 }
 
 /** Turns the form into the API body; empty path map rows are dropped. */
@@ -272,12 +315,18 @@ export function formBody(f: DownloaderForm): Record<string, unknown> {
 		category_shows: f.category_shows.trim(),
 		category_music: f.category_music.trim(),
 		priority: Number(f.priority) || 1,
-		path_map: f.path_map.map((p) => ({ theirs: p.theirs.trim(), ours: p.ours.trim() })).filter((p) => p.theirs || p.ours),
+		path_map: f.path_map.map((p) => ({ theirs: p.theirs.trim(), ours: p.ours.trim(), ...(p.link ? { link: true } : {}) })).filter((p) => p.theirs || p.ours),
 		allow_local_network: f.allow_local_network,
 		writable: f.writable,
 		tags: f.tags,
-		...(f.kind === 'qbittorrent' ? { category_after_import: f.category_after_import.trim() } : {}),
-		...(f.kind === 'sabnzbd' || f.kind === 'nzbget' ? {} : { own_only: f.own_only }),
+		...(f.kind === 'qbittorrent' ? {
+			category_after_import: f.after_import_mode === 'off' ? '' : f.category_after_import.trim(),
+			after_import_per_type: f.after_import_mode === 'type',
+			category_after_import_movies: f.after_import_mode === 'off' ? '' : f.category_after_import_movies.trim(),
+			category_after_import_shows: f.after_import_mode === 'off' ? '' : f.category_after_import_shows.trim(),
+			category_after_import_music: f.after_import_mode === 'off' ? '' : f.category_after_import_music.trim()
+		} : {}),
+		...(f.kind === 'sabnzbd' || f.kind === 'nzbget' ? { clear_finished: f.clear_finished } : { own_only: f.own_only }),
 		...(seedingFields(f.kind) === 'none' ? {} : { after_seeding: seedingBody(f) })
 	};
 }
@@ -289,7 +338,7 @@ function goal(v: number | '' | null): number | null {
 
 /** Which After seeding fields a Downloader gets: none for Usenet, goals only where ratio and time are reported. */
 export function seedingFields(kind: DownloaderView['kind']): 'none' | 'remove' | 'goals' {
-	if (kind === 'sabnzbd' || kind === 'nzbget') return 'none';
+	if (kind === 'sabnzbd' || kind === 'nzbget' || kind === 'plugin') return 'none';
 	return seedGoalKinds.includes(kind) ? 'goals' : 'remove';
 }
 
@@ -347,7 +396,6 @@ export function phaseTone(phase: string): Tone {
 		case 'needs_a_decision':
 		case 'import_refused':
 			return 'fail';
-		case 'removed':
 		case 'paused':
 			return 'idle';
 	}

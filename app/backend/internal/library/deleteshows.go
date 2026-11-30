@@ -31,17 +31,19 @@ var (
 
 // RemoveScope is the part of a show or artist a delete takes: one season or
 // some episodes (episode ids) of a show, one album (part id) or some tracks
-// (track ids) of an artist. Empty means the whole title.
+// (track ids) of an artist, or one file of a movie. Empty means the whole
+// title.
 type RemoveScope struct {
 	Season     *int    `json:"season,omitempty"`
 	EpisodeIDs []int64 `json:"episode_ids,omitempty"`
 	AlbumID    *int64  `json:"album_id,omitempty"`
 	TrackIDs   []int64 `json:"track_ids,omitempty"`
+	FileID     *int64  `json:"file_id,omitempty"`
 }
 
 // Whole says the scope is the whole title.
 func (sc RemoveScope) Whole() bool {
-	return sc.Season == nil && len(sc.EpisodeIDs) == 0 && sc.AlbumID == nil && len(sc.TrackIDs) == 0
+	return sc.Season == nil && len(sc.EpisodeIDs) == 0 && sc.AlbumID == nil && len(sc.TrackIDs) == 0 && sc.FileID == nil
 }
 
 // music says the scope is part of an artist.
@@ -50,7 +52,7 @@ func (sc RemoveScope) music() bool { return sc.AlbumID != nil || len(sc.TrackIDs
 // Check says what is wrong with a scope: more than one part chosen.
 func (sc RemoveScope) Check() error {
 	n := 0
-	for _, set := range []bool{sc.Season != nil, len(sc.EpisodeIDs) > 0, sc.AlbumID != nil, len(sc.TrackIDs) > 0} {
+	for _, set := range []bool{sc.Season != nil, len(sc.EpisodeIDs) > 0, sc.AlbumID != nil, len(sc.TrackIDs) > 0, sc.FileID != nil} {
 		if set {
 			n++
 		}
@@ -213,6 +215,8 @@ func planRemoveEpisodes(ctx context.Context, db Reader, titleID int64, sc Remove
 		switch {
 		case !c.DeleteFiles:
 			rf.Why = "kept: files stay on disk unless you choose to delete them"
+		case lf.LookOnly:
+			rf.Why = "kept: the Library folder is look-only; HolyArrs never deletes files there"
 		case f.Origin != "imported" && f.Origin != "adopted":
 			rf.Why = "kept: found on disk, not imported or adopted; HolyArrs never deletes it"
 		case len(out) > 0:
@@ -332,6 +336,7 @@ func uniq(ids []int64) map[int64]bool {
 // imported and adopted files go to the holding folder, so their Slots look
 // for nothing until Keep up to date is turned on again. The show stays.
 func (s *Service) RemoveEpisodes(ctx context.Context, titleID int64, sc RemoveScope, c RemoveChoice, apply bool, by domain.Actor) (RemovePlan, error) {
+	c = handsOffChoice(ctx, s.Store.Read(), c)
 	unlock := s.Store.LockFiles()
 	defer unlock()
 	p, t, set, err := planRemoveEpisodes(ctx, s.Store.Read(), titleID, sc, c, s.now())

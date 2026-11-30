@@ -45,11 +45,7 @@ type tmdbShow struct {
 		} `json:"results"`
 	} `json:"alternative_titles,omitempty"`
 	Translations *struct {
-		List []struct {
-			Data struct {
-				Name string `json:"name"`
-			} `json:"data"`
-		} `json:"translations"`
+		List []tmdbTranslation `json:"translations"`
 	} `json:"translations,omitempty"`
 }
 
@@ -91,14 +87,16 @@ func (m tmdbShow) show(images string) Show {
 		out.Seasons = append(out.Seasons, Season{Number: s.Number, Name: s.Name})
 	}
 	out.OtherNames = append(out.OtherNames, m.OriginalName)
-	if m.AltTitles != nil {
-		for _, a := range m.AltTitles.Results {
-			out.OtherNames = append(out.OtherNames, a.Title)
-		}
-	}
+	// Translations first: they are the names local trackers use, and the
+	// list is capped, so a long list of other spellings must not push them out.
 	if m.Translations != nil {
 		for _, tr := range m.Translations.List {
 			out.OtherNames = append(out.OtherNames, tr.Data.Name)
+		}
+	}
+	if m.AltTitles != nil {
+		for _, a := range m.AltTitles.Results {
+			out.OtherNames = append(out.OtherNames, a.Title)
 		}
 	}
 	return out
@@ -167,6 +165,9 @@ func (t *TMDB) Show(ctx context.Context, id string) (Show, error) {
 	var m tmdbShow
 	if err := json.Unmarshal(b, &m); err != nil {
 		return Show{}, fmt.Errorf("TMDB: odd answer: %w", err)
+	}
+	if m.Translations != nil {
+		t.keepTexts(ctx, "show", strconv.FormatInt(n, 10), titleTexts(m.Translations.List))
 	}
 	out := m.show(t.images())
 	for _, se := range m.Seasons {

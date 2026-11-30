@@ -48,6 +48,9 @@ export interface SourceSummary {
 	calls_24h: number;
 	failures_24h: number;
 	avg_ms_24h: number;
+	last_result?: string | null;
+	last_grab?: string | null;
+	grabs_30d?: number;
 }
 
 export interface SourceView {
@@ -56,6 +59,11 @@ export interface SourceView {
 	protocol: 'torrent' | 'usenet';
 	format: 'torznab' | 'newznab' | 'rss' | 'bridge' | 'site';
 	site?: string;
+	// site_user is the person's user id on a built-in site that asks for one beside the key.
+	site_user?: string;
+	// site_login is 'cookie' when the Source signs in with a browser cookie.
+	site_login?: string;
+	site_agent?: string;
 	url: string;
 	api_key: string;
 	use_for: SourceUse;
@@ -64,6 +72,10 @@ export interface SourceView {
 	min_seeders: number | null;
 	limits: SourceLimits;
 	tags?: string[];
+	// multi_languages: language codes a MULTi release carries on this Source.
+	multi_languages?: string[];
+	// no_language_languages: language codes a release here carries when its name shows none.
+	no_language_languages?: string[];
 	downloader_id?: number;
 	state: string;
 	health: SourceHealth;

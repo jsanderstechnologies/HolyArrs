@@ -26,6 +26,7 @@ describe('welcome qBittorrent sign-in way', () => {
 	it('asks for the key first and never sends a user name left from the other way', async () => {
 		const ctx: any = { error: '', busy: false };
 		const s = createWelcomeDownloader(ctx);
+		s.pickDl('qbittorrent');
 		expect(s.qbitWay).toBe('key');
 		expect(s.dlUser).toBe(false);
 		s.pickWay('login');

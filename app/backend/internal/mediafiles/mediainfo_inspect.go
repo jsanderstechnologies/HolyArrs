@@ -1,6 +1,6 @@
 // Media header reading: a bounded subset of media container headers.
 //
-// One reader serves Matroska/WebM and MP4/MOV. It reads only headers (never
+// One reader serves Matroska/WebM, MP4/MOV, AVI and MPEG-TS/M2TS. It reads only headers (never
 // samples), and hard limits on elements, nesting, tracks and bytes per read
 // keep a hostile file from hanging it or making it allocate much.
 
@@ -32,7 +32,7 @@ const (
 // Errors. Every reading error wraps ErrMalformed or ErrLimit, except plain
 // I/O errors from the reader itself.
 var (
-	ErrUnsupported = errors.New("not a Matroska or MP4 file")
+	ErrUnsupported = errors.New("not a supported media container")
 	ErrMalformed   = errors.New("malformed container")
 	ErrLimit       = errors.New("container is past a reading limit")
 )
@@ -45,6 +45,9 @@ type Track struct {
 	Format   string // short codec name (hevc, h264, aac, flac ...); "" when not known
 	Language string // as the file writes it (eng, en-US); "" when the file names none
 	Name     string
+	// Untagged is true when Language holds the container's default
+	// because the file names no language (Matroska: eng).
+	Untagged bool
 
 	Default         bool
 	Forced          bool
@@ -81,6 +84,10 @@ type Info struct {
 	AudioLanguages []string
 	AudioTracks    int
 	AudioUnknown   bool
+	// AudioUntagged is the container's default language ("en" for
+	// Matroska) when an audio track names none; it is not in
+	// AudioLanguages, as the file name may know better.
+	AudioUntagged string
 	// AudioCodecs are the audio tracks' codecs ("alac", "flac", "aac",
 	// "mp3", ...); a track whose codec is not known adds nothing.
 	AudioCodecs []string
@@ -199,7 +206,7 @@ func InspectReaderAt(r io.ReaderAt, size int64) (Info, error) {
 	return buildInfo(h, size), nil
 }
 
-// ReadTracks lists every track of a Matroska/WebM or MP4/MOV file of size
+// ReadTracks lists every track of a Matroska/WebM, MP4/MOV, AVI or TS file of size
 // bytes. It returns ErrUnsupported for other files and ErrMalformed when the
 // movie header is missing.
 func ReadTracks(r io.ReaderAt, size int64) ([]Track, error) {
@@ -230,6 +237,17 @@ func readHeaders(r io.ReaderAt, size int64) (headers, error) {
 	case looksLikeMP4(prefix):
 		return inspectMP4(r, size)
 	}
+	// AVI needs 12 bytes and a transport stream three packets in a row.
+	prefix, err = readAt(r, 0, min64(size, 1024))
+	if err != nil {
+		return headers{}, fmt.Errorf("inspect media header: %w", err)
+	}
+	if looksLikeAVI(prefix) {
+		return inspectAVI(r, size)
+	}
+	if packet, sync, start, ok := tsLayout(prefix); ok {
+		return inspectTS(r, size, packet, sync, start)
+	}
 	return headers{}, ErrUnsupported
 }
 
@@ -252,7 +270,9 @@ func buildInfo(h headers, size int64) Info {
 			if t.Format != "" {
 				info.AudioCodecs = append(info.AudioCodecs, t.Format)
 			}
-			if normalized, ok := normalizeLanguage(t.Language); ok {
+			if normalized, ok := normalizeLanguage(t.Language); ok && t.Untagged {
+				info.AudioUntagged = normalized
+			} else if ok {
 				info.AudioLanguages = append(info.AudioLanguages, normalized)
 			} else {
 				info.AudioUnknown = true
@@ -300,6 +320,9 @@ func roundRate(fps float64) float64 {
 	return math.Round(fps*1000) / 1000
 }
 
+// NormalizeLanguage reads a track's language tag as a base code ("en"); false when it names none.
+func NormalizeLanguage(value string) (string, bool) { return normalizeLanguage(value) }
+
 func normalizeLanguage(value string) (string, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" || strings.EqualFold(value, "und") || strings.HasPrefix(strings.ToLower(value), "und-") {
@@ -310,7 +333,9 @@ func normalizeLanguage(value string) (string, bool) {
 		return "", false
 	}
 	base, confidence := tag.Base()
-	if confidence == language.No || base.String() == "und" {
+	switch b := base.String(); {
+	case confidence == language.No, b == "und", b == "mul", b == "zxx", b == "mis", b == "unk",
+		len(b) == 3 && b >= "qaa" && b <= "qtz": // no, many, other or private-use language: not one we can name
 		return "", false
 	}
 	return base.String(), true

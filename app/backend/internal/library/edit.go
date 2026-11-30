@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
@@ -29,6 +30,7 @@ type TitleChange struct {
 	LibraryFolderID *int64  `json:"library_folder_id"`
 	EpisodeOrder    *string `json:"episode_order"`
 	NewSeasons      *string `json:"new_seasons"`
+	SeasonChoice    *string `json:"season_choice"`
 	// EpisodeGroupID picks one of the show's TMDB episode orders; "" goes
 	// back to TMDB's own numbering.
 	EpisodeGroupID *string `json:"episode_group_id"`
@@ -81,7 +83,7 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 	switch {
 	case show && (c.ReleaseGate != nil || c.GateDelayDays != nil):
 		return res, ErrMovieOnly
-	case !show && (c.EpisodeOrder != nil || c.NewSeasons != nil || c.EpisodeGroupID != nil || c.PackWindow != nil):
+	case !show && (c.EpisodeOrder != nil || c.NewSeasons != nil || c.SeasonChoice != nil || c.EpisodeGroupID != nil || c.PackWindow != nil):
 		return res, ErrShowOnly
 	case c.PackWindow != nil && (*c.PackWindow < 0 || *c.PackWindow > MaxPackWindow):
 		return res, ErrBadPackWindow
@@ -89,6 +91,8 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 		return res, ErrBadOrder
 	case c.NewSeasons != nil && *c.NewSeasons != "all" && *c.NewSeasons != "none":
 		return res, ErrBadNewSeasons
+	case c.SeasonChoice != nil && !ValidSeasonChoice(*c.SeasonChoice):
+		return res, ErrBadSeasonChoice
 	}
 	if c.EpisodeGroupID != nil && *c.EpisodeGroupID != "" {
 		if err := s.checkGroup(ctx, cur, *c.EpisodeGroupID); err != nil {
@@ -104,10 +108,20 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 		if want, wrong := folderKindOf(cur.Kind); lf.Kind != want {
 			return res, wrong
 		}
-		if h := CheckFolder(lf.Path, s.DownloadFolders(ctx)); !h.Usable() {
+		if lf.LookOnly {
+			// Nothing is moved into a look-only folder; naming the one it is already in changes nothing.
+			var here int
+			_ = s.Store.Read().QueryRowContext(ctx, "SELECT count(*) FROM versions WHERE title_id = ? AND is_main = 1 AND library_folder_id = ?", titleID, lf.ID).Scan(&here)
+			if here == 0 {
+				return res, mediafiles.ErrLookOnly
+			}
+			c.LibraryFolderID = nil
+		} else if h := CheckFolder(lf.Path, s.DownloadFolders(ctx)); !h.Usable() {
 			return res, &FolderError{Health: h}
 		}
-		newFolder = &lf
+		if c.LibraryFolderID != nil {
+			newFolder = &lf
+		}
 	}
 	now := s.now()
 	var t mediafiles.Title
@@ -118,8 +132,13 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 			return err
 		}
 		if c.KeepUpToDate != nil {
+			// A title whose copies all live in look-only folders is never kept up to date.
+			if *c.KeepUpToDate && onlyLookOnly(ctx, tx, titleID) {
+				return mediafiles.ErrLookOnly
+			}
 			t.KeepUpToDate = *c.KeepUpToDate
-			qs := []string{"UPDATE items SET keep_up_to_date = ? WHERE title_id = ?", "UPDATE versions SET keep_up_to_date = ? WHERE title_id = ?"}
+			qs := []string{"UPDATE items SET keep_up_to_date = ? WHERE title_id = ?",
+				"UPDATE versions SET keep_up_to_date = ? WHERE title_id = ? AND library_folder_id NOT IN (SELECT id FROM library_folders WHERE look_only = 1)"}
 			if show {
 				// A show's seasons and episodes keep their own switches.
 				qs = qs[1:]
@@ -141,6 +160,31 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 		}
 		if c.NewSeasons != nil {
 			t.NewPartsPolicy = *c.NewSeasons
+		}
+		if c.SeasonChoice != nil {
+			t.SeasonChoice = c.SeasonChoice
+			if *c.SeasonChoice == SeasonsFuture {
+				f := now
+				t.FutureFrom = &f
+				t.NewPartsPolicy = "all"
+				ts, who := database.FormatTime(now), ActorText(by)
+				ahead := "(air_date IS NULL OR air_date > ?)"
+				if _, err := tx.Exec(`UPDATE items SET keep_up_to_date = CASE WHEN `+ahead+` THEN 1 ELSE 0 END, updated_at = ?, updated_by = ?
+					WHERE title_id = ? AND kind = 'episode' AND part_id IN (SELECT id FROM parts WHERE title_id = ? AND kind = 'season' AND number > 0)`,
+					ts, ts, who, titleID, titleID); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`UPDATE parts SET keep_up_to_date = CASE WHEN
+					EXISTS (SELECT 1 FROM items WHERE part_id = parts.id AND kind = 'episode' AND `+ahead+`)
+					OR NOT EXISTS (SELECT 1 FROM items WHERE part_id = parts.id AND kind = 'episode')
+					THEN 1 ELSE 0 END, updated_at = ?, updated_by = ?
+					WHERE title_id = ? AND kind = 'season' AND number > 0`,
+					ts, ts, who, titleID); err != nil {
+					return err
+				}
+			} else {
+				t.FutureFrom = nil
+			}
 		}
 		if c.PackWindow != nil {
 			t.PackWindow = *c.PackWindow
@@ -243,7 +287,8 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 }
 
 // goodEnoughTx works out the Good enough flag of each of the Version's Slots
-// with a File, and swaps in_library and better_wanted to match.
+// with a File, and swaps in_library and better_wanted to match. keep says
+// the title is kept up to date; each Slot then follows mediafiles.SlotKept.
 func goodEnoughTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, keep bool, by domain.Actor) ([]SlotChange, error) {
 	var pr mediafiles.PickRules
 	if err := database.Get(ctx, tx, "pick_rules", v.PickRulesID, &pr); err != nil {
@@ -251,6 +296,10 @@ func goodEnoughTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, keep bo
 	}
 	slots, err := database.Select[mediafiles.Slot](ctx, tx, "slots", "version_id = ? AND file_id IS NOT NULL", v.ID)
 	if err != nil {
+		return nil, err
+	}
+	var t mediafiles.Title
+	if err := database.Get(ctx, tx, "titles", v.TitleID, &t); err != nil {
 		return nil, err
 	}
 	var out []SlotChange
@@ -263,12 +312,16 @@ func goodEnoughTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, keep bo
 		if f.ReleaseName != nil && *f.ReleaseName != "" {
 			name = *f.ReleaseName
 		}
-		ge := mediafiles.OwnedReachesGoodEnough(name, f.MediaInfo, pr.Body) && fileMeetsVersionChoices(v, f)
+		ge := mediafiles.OwnedFileReachesGoodEnough(f, name, t, pr.Body) && fileMeetsVersionChoices(v, f)
+		if ge && pr.Body.ReplaceUnderMin {
+			ge = !underMinTx(ctx, tx, v, sl, name, f, pr.Body)
+		}
+		kept := keep && mediafiles.SlotKept(sl, true, v.KeepUpToDate)
 		to := sl.State
 		switch {
-		case sl.State == mediafiles.SlotInLibrary && !ge && keep && v.KeepUpToDate:
+		case sl.State == mediafiles.SlotInLibrary && !ge && kept:
 			to = mediafiles.SlotBetterWanted
-		case sl.State == mediafiles.SlotBetterWanted && (ge || !keep):
+		case sl.State == mediafiles.SlotBetterWanted && (ge || !kept):
 			to = mediafiles.SlotInLibrary
 		}
 		if to == sl.State && ge == sl.GoodEnough {
@@ -314,4 +367,29 @@ func (s *Service) checkGroup(ctx context.Context, t mediafiles.Title, id string)
 		return fmt.Errorf("%w: %v", ErrEpisodeGroupUnread, err)
 	}
 	return nil
+}
+
+// onlyLookOnly says the title has copies and every one lives in a look-only Library folder.
+func onlyLookOnly(ctx context.Context, q database.Querier, titleID int64) bool {
+	var all, look int
+	_ = q.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(`+mediafiles.LookOnlySQL+`), 0) FROM versions v WHERE v.title_id = ?`, titleID).Scan(&all, &look)
+	return all > 0 && all == look
+}
+
+// underMinTx says whether a Slot's File is below its step's smallest size
+// for the Item's runtime (the title's when the Item has none).
+func underMinTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, sl mediafiles.Slot, name string, f mediafiles.File, body mediafiles.PickRulesBody) bool {
+	runtime := 0
+	var it mediafiles.Item
+	if database.Get(ctx, tx, "items", sl.ItemID, &it) == nil && it.Runtime != nil {
+		runtime = *it.Runtime
+	}
+	if runtime <= 0 {
+		var t mediafiles.Title
+		if database.Get(ctx, tx, "titles", v.TitleID, &t) == nil {
+			runtime = t.RuntimeMinutes
+		}
+	}
+	step := mediafiles.CurrentOf(mediafiles.JudgeName(name, f.MediaInfo), f.Size, time.Time{}, body).Step
+	return mediafiles.FileUnderMin(body, step, f.Size, runtime)
 }

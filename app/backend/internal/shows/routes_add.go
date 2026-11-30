@@ -12,6 +12,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediaservers"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 )
 
@@ -22,6 +23,8 @@ type ShowResult struct {
 	TitleID  int64 `json:"title_id,omitempty"` // set when already in the Library
 	NeverAdd bool  `json:"never_add,omitempty"`
 	Ask      any   `json:"ask,omitempty"` // the open ask for it, if any
+	// OwnedOn names the media servers holding it in a library counted as owned.
+	OwnedOn []string `json:"owned_on,omitempty"`
 	// Hidden: hidden from browsing; managers still find it here to add it.
 	Hidden bool `json:"hidden,omitempty"`
 }
@@ -87,7 +90,7 @@ func (h *AddHandlers) lookupShows(w http.ResponseWriter, r *http.Request) {
 	byID = byID && (k == "tmdb" || k == "tvdb" || k == "tvmaze" || k == "imdb")
 	if byID {
 		sh, err := New(h.Lib).LookupShow(r.Context(), k+":"+strings.TrimSpace(term[len(k)+1:]), source)
-		if err != nil && !errors.Is(err, metadata.ErrShowNotFound) {
+		if err != nil && (!errors.Is(err, metadata.ErrShowNotFound) || errors.Is(err, ErrTVDBIDNeedsKey)) {
 			h.Fail(w, err)
 			return
 		}
@@ -104,6 +107,7 @@ func (h *AddHandlers) lookupShows(w http.ResponseWriter, r *http.Request) {
 			h.Fail(w, err)
 			return
 		}
+		list = WithYear(r.Context(), p.SearchShows, term, list)
 	}
 	fillTMDBIDs(r.Context(), h.finderFor(source), list)
 	out := []ShowResult{}
@@ -119,6 +123,10 @@ func (h *AddHandlers) lookupShows(w http.ResponseWriter, r *http.Request) {
 		}
 		var err error
 		if v.TitleID, err = library.ShowByIDs(r.Context(), h.Store.Read(), sh.IDs); err != nil {
+			webserver.Internal(w, "api", err)
+			return
+		}
+		if v.OwnedOn, err = mediaservers.OwnedOn(r.Context(), h.Store.Read(), "show", sh.IDs); err != nil {
 			webserver.Internal(w, "api", err)
 			return
 		}
@@ -147,13 +155,15 @@ func Source(lib *library.Service, name string) (metadata.ShowProvider, error) {
 	return lib.Shows.Get(name)
 }
 
-const addShowHelp = `send {"id": "tmdb:<number>"} (or tvdb:, tvmaze:, imdb:) with optional library_folder_id, pick_rules_id, keep_up_to_date, seasons (all, future, latest, none), new_seasons (all, none), episode_order (aired, daily, absolute), details_source (tmdb, tvmaze, tvdb), search_on_add, more_versions ([{"label": "4K", "pick_rules_id": <id>, "library_folder_id": <id>}])`
+const addShowHelp = `send {"id": "tmdb:<number>"} (or tvdb:, tvmaze:, imdb:) with optional library_folder_id, pick_rules_id, keep_up_to_date, seasons (all, future, latest, none), new_seasons (all, none), episode_order (aired, daily, absolute), details_source (tmdb, tvmaze, tvdb), search_on_add, season_numbers ([1, 2]: keep only these seasons up to date; 0 is Specials), more_versions ([{"label": "4K", "pick_rules_id": <id>, "library_folder_id": <id>}]), tags (["anime"])`
 
 func (h *AddHandlers) addShow(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID string `json:"id"`
 		ShowAddOptions
 		Follow *bool `json:"follow"` // put it on the adder's calendar (default true)
+		// SeasonList, when sent, keeps exactly these seasons up to date (the owner's season picker).
+		SeasonList *[]int `json:"season_numbers"`
 	}
 	sent, ok := webserver.DecodeKeys(w, r, &body, addShowHelp)
 	if !ok {
@@ -162,6 +172,16 @@ func (h *AddHandlers) addShow(w http.ResponseWriter, r *http.Request) {
 	if err := h.Defaults(r.Context(), sent, &body.ShowAddOptions); err != nil {
 		webserver.Internal(w, "api", err)
 		return
+	}
+	if body.SeasonList != nil {
+		body.SeasonNumbers = []int{}
+		for _, n := range *body.SeasonList {
+			if n < 0 {
+				webserver.Fail(w, http.StatusBadRequest, addShowHelp)
+				return
+			}
+			body.SeasonNumbers = append(body.SeasonNumbers, n)
+		}
 	}
 	if strings.TrimSpace(body.ID) == "" {
 		webserver.Fail(w, http.StatusBadRequest, addShowHelp)

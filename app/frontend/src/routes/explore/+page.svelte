@@ -29,7 +29,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import { artistSheets } from '#lib/requests/index.ts';
 	import { libraryTitles, ownedLibrary, partOff, partOn } from '#lib/mediafiles/index.ts';
-	import { anchorDelta, canReturn, putOffsets, readAnchor, readOffsets, type ExploreReturn, headPath, serverRow, tailPath, type HeadAnswer, type TailAnswer, markTransitions, dedupeTop, filterRows, parseType, typeHref, enoughCards, genreRowPath, genreCardHref, genreRowAfter, GENRE_ROW_MAX, ROW_MIN, type GenreRowCard, type ExploreType, TopServicesRow, ExploreHero, CategoryStrip, GenreBanner, leaveOut, newHref, newServicesPath, type NewServicesAnswer, whyShown } from '#lib/discover/index.ts';
+	import { anchorDelta, canReturn, putOffsets, readAnchor, readOffsets, type ExploreReturn, headPath, serverRow, tailPath, type HeadAnswer, type TailAnswer, markTransitions, dedupeTop, filterRows, parseType, searchAddress, typeHref, enoughCards, genreRowPath, genreCardHref, genreRowAfter, GENRE_ROW_MAX, ROW_MIN, type GenreRowCard, type ExploreType, TopServicesRow, ExploreHero, heroFallback, CategoryStrip, GenreBanner, leaveOut, newHref, newServicesPath, type NewServicesAnswer, whyShown } from '#lib/discover/index.ts';
 	import { detailPath, remember, MetadataNotice } from '#lib/metadata/index.ts';
 	import { QuickAsk } from '#lib/requests/index.ts';
 	import { MusicTrendingRows, musicCardHref, MusicGenreTiles } from '#lib/music/index.ts';
@@ -54,7 +54,7 @@
 	let heroAt = $state(0);
 	// First visit: the server may still be fetching the hero's pictures, so the page keeps a same-size placeholder and asks again a few times.
 	let heroWait = $state(0);
-	const HERO_TRIES = 5;
+	const HERO_TRIES = 24;
 	let headLoaded = $state(false);
 	let tailPageNext = 0;
 	let tailMore = $state(false);
@@ -81,7 +81,9 @@
 	// The tab waits for the parts answer; a saved Music pick is kept until Music is known off.
 	const musicOn = $derived(partOn('music'));
 	const musicKept = $derived(!partOff('music'));
-	let type = $state<ExploreType>(parseType(page.url.searchParams.get('type')));
+	// Back can restore a shallow address with the tab or genre picked after Explore opened.
+	const here = () => searchAddress(page.url, page.shallow?.url, typeof location === 'undefined' ? undefined : location.href);
+	let type = $state<ExploreType>(parseType(here().searchParams.get('type')));
 	const typeOptions = $derived(
 		([
 			{ value: 'all', label: t('discover.explore.all'), icon: 'grid' },
@@ -102,7 +104,7 @@
 		} catch {
 			/* The choice is a convenience. */
 		}
-		const url = new URL((page.shallow?.url ?? page.url).href);
+		const url = new URL(here().href);
 		if (t === 'all') url.searchParams.delete('type');
 		else url.searchParams.set('type', t);
 		url.searchParams.delete('genre');
@@ -283,7 +285,8 @@
 	// Hero badges: why the featured title shows (New season, Picked for you).
 	let heroGenres = $state<Record<string, string[]>>({});
 	let taste = $state<string[]>([]);
-	const heroCards = $derived(genreView.genreOn ? genreView.genreHero : hero);
+	// Until the server's hero is in, the first pictured titles of the loaded rows stand in, so the hero is never an empty box.
+	const heroCards = $derived(genreView.genreOn ? genreView.genreHero : hero.length ? hero : heroFallback(head));
 	/** The titles of Trending on streaming, as that row shows them now. */
 	let servicesShown = $state<string[]>([]);
 	// A title shows once in the first 8 rows, counting the hero and the services row.
@@ -448,7 +451,7 @@
 		return to(`/search?q=${encodeURIComponent(c.name)}${kind}`);
 	}
 
-	// Ask is one tap (no sheet); Add opens its sheet (folder and Pick rules).
+	// Ask is one tap (no sheet) unless the person may pick a quality; Add opens its sheet (folder and Pick rules).
 	const quick = (c: ExploreCard, act: 'add' | 'ask') => void (act === 'ask' ? flow?.askNow(c) : flow?.open(c, act));
 
 	/** Movies and shows draw wide title cards; artists keep their square cards. */
@@ -480,7 +483,8 @@
 	const servicesView = createExploreServices(servicesViewCtx);
 	const gone = new AbortController();
 	onMount(() => {
-		if (!page.url.searchParams.has('type')) {
+		const current = here();
+		if (!current.searchParams.has('type') && !current.searchParams.has('genre')) {
 			try {
 				const saved = parseType(localStorage.getItem(TYPE_KEY), musicKept);
 				if (saved !== 'all') setType(saved);
@@ -517,7 +521,7 @@
 					followTmdb={!c.titleId && c.kind === 'show'}>
 					{#snippet growAction()}
 						{#if act && cardTmdb(c)}
-							<IconButton icon="plus" label={act === 'add' ? t('discover.explore.add', { name: c.name }) : t('discover.explore.askFor', { name: c.name })} variant="glass" size="lg" aria-haspopup="dialog" aria-busy={flow?.busy(c) || undefined} onclick={() => void quick(c, act)} />
+							<IconButton icon="plus" label={act === 'add' ? t('discover.explore.add', { name: c.name }) : t('discover.explore.askFor', { name: c.name })} variant="glass" size="lg" aria-haspopup="dialog" aria-busy={flow?.busy(c) || undefined} onclick={() => { count(row.type, 'ask'); void quick(c, act); }} />
 						{/if}
 					{/snippet}
 				</WideCard>
@@ -527,12 +531,12 @@
 {/snippet}
 
 <!-- A row outside this page (Trending on streaming) asks with the card as this page last saw it, so the button goes once asked. -->
-{#snippet rowAsk(c: ExploreCard)}{@render heroAction(live(c))}{/snippet}
+{#snippet rowAsk(c: ExploreCard)}{@render heroAction(live(c), 'top_services')}{/snippet}
 
-{#snippet heroAction(c: ExploreCard)}
+{#snippet heroAction(c: ExploreCard, rowType = 'hero')}
 	{@const act = cardAction(c, { manage, ask: mayAsk })}
 	{#if act && cardTmdb(c)}
-		<IconButton icon="plus" label={act === 'add' ? t('discover.explore.add', { name: c.name }) : t('discover.explore.askFor', { name: c.name })} variant="glass" size="lg" aria-haspopup="dialog" aria-busy={flow?.busy(c) || undefined} onclick={() => void quick(c, act)} />
+		<IconButton icon="plus" label={act === 'add' ? t('discover.explore.add', { name: c.name }) : t('discover.explore.askFor', { name: c.name })} variant="glass" size="lg" aria-haspopup="dialog" aria-busy={flow?.busy(c) || undefined} onclick={() => { count(rowType, 'ask'); void quick(c, act); }} />
 	{/if}
 {/snippet}
 
@@ -741,7 +745,13 @@
 	@media (max-width: 767px) { .types :global(.ui-seg) { display: grid; width: 100%; } .types :global(.ui-seg button) { padding: 0 8px; } .music-banner { margin-top: 28px; } }
 	/* Phones: the pills share the row with Genres (never wider than the screen); a long genre name ends in an ellipsis. */
 	@media (max-width: 767px) { .types { max-width: 100%; } .types :global(.ui-seg) { flex: 1 1 auto; width: auto; min-width: 0; } .genre-pick { flex: none; min-width: 0; } .genre-pick :global(.trigger) { max-width: 36vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
-	@media (max-width: 479px) { .types :global(.ui-seg button) { padding: 0 6px; font-size: 13px; min-width: 0; } .genre-pick { margin-left: 6px; } .genre-pick :global(.trigger) { padding: 0 12px; font-size: 13px; } }
+	@media (max-width: 479px) { .types :global(.ui-seg button) { padding: 0 6px; font-size: 13px; min-width: max-content; white-space: nowrap; } .genre-pick { flex: 0 1 auto; margin-left: 6px; } .genre-pick :global(.trigger) { padding: 0 12px; font-size: 13px; } }
+	/* Small phones: each pill is as wide as its name so none breaks onto two lines; the picked one carries the fill, as an equal-width thumb would miss. */
+	@media (max-width: 479px) {
+		.types :global(.ui-seg) { grid-auto-columns: auto; }
+		.types :global(.ui-seg .thumb) { display: none; }
+		.types :global(.ui-seg button[aria-checked='true']) { background: var(--seg-thumb); box-shadow: 0 1px 2px rgb(0 0 0 / 12%), 0 0 0 .5px rgb(0 0 0 / 4%); }
+	}
 	/* Phones: the words win, the glyphs step aside, so no label is clipped. */
 	@media (min-width: 360px) and (max-width: 479px) { .types :global(.ui-seg button svg) { display: none; } }
 	@media (max-width: 359px) {

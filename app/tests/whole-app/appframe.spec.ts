@@ -114,7 +114,7 @@ test('Schedules: next feed check, run it now, change how often', async () => {
 	await phone(page, '/settings/schedules');
 });
 
-test('a newer release shows a notice; off asks nothing', async () => {
+test('a newer release shows a notice, and the check is always on', async () => {
 	// The update check settings moved to System > Health checks; the notice stays on This app.
 	const saved = async () => {
 		await page.getByRole('button', { name: 'Save' }).click();
@@ -133,14 +133,7 @@ test('a newer release shows a notice; off asks nothing', async () => {
 	await expect(upd.getByRole('link', { name: 'What changed' })).toHaveAttribute('href', 'https://github.com/HolyArrs/HolyArrs/releases/tag/v9.9.9');
 	await page.goto('/settings/health');
 	await expect(page.getByTestId('update-privacy')).toContainText('api.github.com');
-	await page.getByLabel('Check for a newer HolyArrs').uncheck();
-	await saved();
-	await page.goto('/health?tab=updates');
-	await expect(page.getByTestId('status-updates')).toContainText('Update check is off');
-	await expect(page.getByTestId('status-updates').getByRole('button', { name: /^Check (now|again)$/ })).toHaveCount(0);
-	await page.goto('/settings/health');
-	await page.getByLabel('Check for a newer HolyArrs').check();
-	await saved();
+	await expect(page.getByLabel('Check for a newer HolyArrs')).toHaveCount(0);
 	await axe(page, '/settings/health');
 	await page.goto('/settings/this-app');
 	await axe(page, '/settings/this-app');
@@ -167,4 +160,23 @@ test('the API page: key, scopes, base address, examples and every route', async 
 	expect((await raw.json()).openapi).toMatch(/^3\./);
 	await axe(page, '/settings/api');
 	await phone(page, '/settings/api');
+});
+
+
+test('the notification bell counts a duplicate update warning once', async ({ browser }) => {
+	const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+	const p = await ctx.newPage();
+	await p.route('**/api/v1/settings/status', (route) => route.fulfill({ json: {
+		items: [{ group: 'system', page: '/settings/this-app', text: 'HolyArrs 9.9.9 is out', severity: 'warning' }], unset: {}, known: []
+	} }));
+	await p.route('**/api/v1/app/update', (route) => route.fulfill({ json: { on: true, newer: true, latest: '9.9.9' } }));
+	await p.route('**/api/v1/health/checks', (route) => route.fulfill({ json: { checks: [] } }));
+	await signIn(p, owner());
+	const bell = p.locator('.alerts-bell');
+	await bell.click();
+	const panel = p.getByRole('dialog', { name: 'Recent alerts' });
+	await expect(panel.locator('.pins .row')).toHaveCount(1);
+	await expect(bell.locator('.alerts-count')).toHaveText('1');
+	await expect(panel).toContainText('9.9.9');
+	await ctx.close();
 });

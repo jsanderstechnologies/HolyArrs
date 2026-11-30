@@ -101,3 +101,36 @@ func FollowedDownloads(ctx context.Context, q database.Lister) (map[int64]bool, 
 	}
 	return out, rows.Err()
 }
+
+// SlotDownloadTx reads a Slot's state, the download it waits on and its
+// file inside a write.
+func SlotDownloadTx(tx *sql.Tx, slotID int64) (state string, active, file sql.NullInt64, err error) {
+	err = tx.QueryRow("SELECT state, active_download_id, file_id FROM slots WHERE id = ?", slotID).Scan(&state, &active, &file)
+	return state, active, file, err
+}
+
+// SlotFileGoodTx says whether a Slot has a present File and whether it is
+// good enough, inside a write.
+func SlotFileGoodTx(tx *sql.Tx, slotID int64) (hasFile, goodEnough bool, err error) {
+	err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM files f WHERE f.id = s.file_id AND f.state = 'present'), s.good_enough
+		FROM slots s WHERE s.id = ?`, slotID).Scan(&hasFile, &goodEnough)
+	return hasFile, goodEnough, err
+}
+
+// SlotsOnDownload lists the Slots in a state that still wait on a download,
+// as Slot id to download id.
+func SlotsOnDownload(ctx context.Context, db *sql.DB, state SlotState) (map[int64]int64, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, active_download_id FROM slots WHERE state = ? AND active_download_id IS NOT NULL`, string(state))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var sid, did int64
+		if rows.Scan(&sid, &did) == nil {
+			out[sid] = did
+		}
+	}
+	return out, rows.Err()
+}

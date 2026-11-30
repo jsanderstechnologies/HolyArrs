@@ -23,7 +23,7 @@
 <p align="center"><a href="https://holyarrs.com/sponsor"><img src="https://holyarrs.com/sponsors/banner.gif" alt="Sponsors"></a></p>
 
 > [!NOTE]
-> **HolyArrs 1.2.0: rauður punktur sýnir hvað þarf athygli, og tengiprófið nefnir nákvæmlega vandann.** Plex-merki á umbeðna titla, nöfn á þínu máli og yfir 30 lagfæringar. Tengdu öpp í gegnum MCP með lyklum sem þú stjórnar. [Sjáðu hvað er nýtt](https://holyarrs.com/whats-new/)
+> **HolyArrs 1.3.2: flyttu inn skrár handvirkt úr Safninu.** Lengd, mynd og hljóð kvikmyndaskráa eru athuguð fyrir innflutning, og margar lagfæringar. [Sjáðu hvað er nýtt](https://holyarrs.com/whats-new/)
 
 > Hvert veggspjald, hver stikla og hver einkunn í HolyArrs kemur frá server sem ég rek og borga sjálfur, svo að það haldist ókeypis fyrir alla. Ef HolyArrs gerði bíókvöldið aðeins betra heldur styrktaraðili ljósunum kveiktum fyrir okkur öll 💛
 >
@@ -374,7 +374,7 @@ Image er ekki með shell, svo `docker exec -it holyarrs /bin/bash` virkar ekki. 
 - Læst úti af eigandareikningnum:
 
     ```sh
-    docker exec -i holyarrs /holyarrs reset-owner
+    docker exec -it holyarrs /holyarrs reset-owner
     ```
 
 - Útgáfunúmer:

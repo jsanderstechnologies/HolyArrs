@@ -48,7 +48,7 @@ type epSlot struct {
 	// sl is nil when the episode has no Slot in this Version.
 	sl  *mediafiles.Slot
 	cur *mediafiles.Current
-	// kept means the episode, its season, the Version and the show are all kept up to date.
+	// kept means the show is kept up to date and the Slot is wanted (mediafiles.SlotKept).
 	kept bool
 	// soon means aired, or airing within a day, when season packs may be taken.
 	soon bool
@@ -101,9 +101,9 @@ func EpisodeLabel(it mediafiles.Item) string {
 	return fmt.Sprintf("S%02dE%02d", s, e)
 }
 
-// currentOf describes the file a Slot holds for the better-than-what-we-have
-// step, or nil when it holds none.
-func currentOf(ctx context.Context, db *sql.DB, sl mediafiles.Slot, pr mediafiles.PickRules) *mediafiles.Current {
+// currentOf describes the file a Slot of Title ti holds for the
+// better-than-what-we-have step, or nil when it holds none.
+func currentOf(ctx context.Context, db *sql.DB, ti mediafiles.Title, sl mediafiles.Slot, pr mediafiles.PickRules) *mediafiles.Current {
 	if sl.FileID == nil {
 		return nil
 	}
@@ -118,7 +118,7 @@ func currentOf(ctx context.Context, db *sql.DB, sl mediafiles.Slot, pr mediafile
 	var ver mediafiles.Version
 	_ = database.Get(ctx, db, "versions", sl.VersionID, &ver)
 	audio := mediafiles.FileLanguages(f.MediaInfo, ver.AudioLanguages)
-	if cur := mediafiles.CurrentOfFile(mediafiles.JudgeName(name, f.MediaInfo), f.Size, f.AddedAt, audio, pr.Body); cur.Step != "" {
+	if cur := mediafiles.CurrentOfOwnedFile(f, name, audio, ti, pr.Body); cur.Step != "" {
 		return &cur
 	}
 	if mediafiles.IsMusicRules(pr.Body) {
@@ -169,9 +169,10 @@ func (s *Searcher) loadShow(ctx context.Context, ti mediafiles.Title, ver mediaf
 	if err != nil {
 		return set, err
 	}
-	partKept := map[int64]bool{}
+	partKept, partLive := map[int64]bool{}, map[int64]bool{}
 	for _, p := range parts {
 		partKept[p.ID] = p.KeepUpToDate && p.DroppedAt == nil
+		partLive[p.ID] = p.DroppedAt == nil
 	}
 	its, err := mediafiles.EpisodesOfTitle(ctx, db, ti.ID)
 	if err != nil {
@@ -208,9 +209,13 @@ func (s *Searcher) loadShow(ctx context.Context, ti mediafiles.Title, ver mediaf
 			e.runtime = *it.Runtime
 		}
 		e.soon = it.AirDate != nil && !it.AirDate.After(soon)
-		e.kept = it.KeepUpToDate && ver.KeepUpToDate && ti.KeepUpToDate && (it.PartID == nil || partKept[*it.PartID])
+		itemKept := it.KeepUpToDate && (it.PartID == nil || partKept[*it.PartID])
+		e.kept = ti.KeepUpToDate && itemKept && ver.KeepUpToDate
 		if e.sl != nil {
-			e.cur = currentOf(ctx, db, *e.sl, set.pr)
+			e.kept = ti.KeepUpToDate && (it.PartID == nil || partLive[*it.PartID]) && mediafiles.SlotKept(*e.sl, itemKept, ver.KeepUpToDate)
+		}
+		if e.sl != nil {
+			e.cur = currentOf(ctx, db, ti, *e.sl, set.pr)
 		}
 		set.eps = append(set.eps, e)
 	}
@@ -329,8 +334,8 @@ func (s *Searcher) judgeShow(ctx context.Context, set showSet, all []found, hand
 	rels := make([]mediafiles.ReleaseFacts, len(all))
 	vs := make([]mediafiles.Verdict, len(all))
 	for i, f := range all {
-		p := releasename.Parse(f.item.Title, releasename.Hints{Size: f.item.Size, Show: true})
-		rels[i] = mediafiles.ReleaseFacts{Name: f.item.Title, Parse: p, Size: f.item.Size, Protocol: f.item.Protocol, Seeders: f.item.Seeders,
+		p := parseItem(f.item, releasename.Hints{Size: f.item.Size, Show: true, MultiLanguages: f.src.MultiLanguages, NoLanguage: f.src.NoLanguageLanguages})
+		rels[i] = mediafiles.ReleaseFacts{Name: f.item.Title, Parse: p, Size: f.item.Size, Protocol: f.item.Protocol, Seeders: f.item.Seeders, ClaimedSeeders: f.item.ClaimedSeeders,
 			PublishedAt: f.item.Published, InfoHash: f.item.InfoHash, SourcePriority: f.src.Priority, Dangerous: bad.has(listingHash(f.item.InfoHash, f.item.Link), f.item.Title)}
 		m := mediafiles.MatchRelease(p, []mediafiles.TitleRef{tref})
 		byID := m.Title == nil && (f.byID || set.sameID(f.item))
@@ -365,6 +370,7 @@ func (s *Searcher) judgeShow(ctx context.Context, set showSet, all []found, hand
 			}
 		}
 	}
+	s.holdStalled(ctx, rels, vs, hand, time.Now())
 	if rules.packsFirst {
 		mediafiles.RankPacksFirst(rels, vs, body)
 	} else {
@@ -390,6 +396,11 @@ func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, re
 	covered := make([]*epSlot, 0, len(found))
 	for _, r := range found {
 		covered = append(covered, byItem[r.ItemID])
+	}
+	for _, e := range covered {
+		if e != nil && e.it.Name != nil {
+			ss.EpisodeTitles = append(ss.EpisodeTitles, *e.it.Name)
+		}
 	}
 	ss.MatchReasons = append(ss.MatchReasons, mediafiles.Reason{Step: "match", Rule: "episode", Effect: "pass", Detail: "holds " + coverLabel(covered)})
 	pack := mediafiles.IsPack(p)

@@ -14,6 +14,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediaservers"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/shows"
 )
@@ -83,6 +84,9 @@ func fits(o domain.Ask, want []int, wantEps []domain.AskEpisodes, futureOnly boo
 func (s *Service) askShow(ctx context.Context, p Person, id string, seasons []int, asked []domain.AskEpisodes, futureOnly bool, q QualityLine, retried bool) (Result, error) {
 	db := s.Store.Read()
 	fourK := q.ID == QualityFourK
+	if fourK && p.NoFourK {
+		return Result{}, ErrQualityNotOffered
+	}
 	defs, err := library.ReadShowDefaults(ctx, db)
 	if err != nil {
 		return Result{}, err
@@ -174,6 +178,14 @@ func (s *Service) askShow(ctx context.Context, p Person, id string, seasons []in
 			return Result{}, &InLibraryError{TitleID: tid, Ready: ready, Show: true}
 		}
 		want, eps = missing, missingEps
+	} else if !fourK && !futureOnly && len(want) == 0 && len(eps) == 0 {
+		// The whole show, held in a library counted as owned. Picked
+		// seasons still go through: the server may lack them.
+		if on, err := mediaservers.OwnedOn(ctx, db, "show", sh.IDs); err != nil {
+			return Result{}, err
+		} else if len(on) > 0 {
+			return Result{}, &InLibraryError{TitleID: tid, Ready: true, Show: true, Server: on[0]}
+		}
 	}
 	if never, err := library.ShowOnNeverAdd(ctx, db, sh.IDs); err != nil {
 		return Result{}, err
@@ -214,7 +226,7 @@ func (s *Service) askShow(ctx context.Context, p Person, id string, seasons []in
 		if err := s.checkLimit(ctx, tx, p, KindShows); err != nil {
 			return err
 		}
-		if _, err := database.Insert(tx, "asks", &a, p.actor()); err != nil {
+		if _, err := database.Insert(tx, "asks", viaPlugin(ctx, &a), p.actor()); err != nil {
 			return err
 		}
 		_, err = tx.Exec(askShowSQL2, a.ID, p.UserID, database.FormatTime(now))
@@ -471,6 +483,9 @@ func showReady(ctx context.Context, db querier, titleID, versionID int64, season
 func (s *Service) addShowForAsk(ctx context.Context, a domain.Ask, set Settings, opt ApproveOptions, by Person) (int64, bool, error) {
 	tid, err := library.ShowByIDs(ctx, s.Store.Read(), a.SourceIDs)
 	if err != nil {
+		return 0, false, err
+	}
+	if set, err = s.animePlace(ctx, a, set, opt, tid != 0); err != nil {
 		return 0, false, err
 	}
 	if err := askedRules(ctx, s.Store.Read(), a, &opt, set.ShowFourKLibraryFolderID, set.ShowFourKPickRulesID, set.ShowLibraryFolderID); err != nil {

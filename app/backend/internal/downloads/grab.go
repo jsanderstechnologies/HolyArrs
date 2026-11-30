@@ -39,7 +39,9 @@ func (m *Manager) HandleGrab(ctx context.Context, r *jobs.Run) error {
 		// outside HolyArrs's category where HolyArrs may not take it. Trying again
 		// changes nothing until a person acts, so the Slot waits on a decision. A Slot
 		// that moved on meanwhile refuses the change; nothing is left to do then.
-		_ = mediafiles.MoveSlot(ctx, m.Store, r.Job.Subject.ID, mediafiles.SlotNeedsADecision, err.Error(), domain.Actor{Kind: "job", ID: r.Job.ID})
+		if mediafiles.MoveSlot(ctx, m.Store, r.Job.Subject.ID, mediafiles.SlotNeedsADecision, err.Error(), domain.Actor{Kind: "job", ID: r.Job.ID}) == nil {
+			m.publish("slot", map[string]any{"id": r.Job.Subject.ID, "state": mediafiles.SlotNeedsADecision, "reason": err.Error(), "not_sent": true})
+		}
 		r.SetResult(map[string]any{"not_sent": err.Error()})
 		return nil
 	}
@@ -65,7 +67,7 @@ func (m *Manager) HandleGrab(ctx context.Context, r *jobs.Run) error {
 		// person with the reason instead of being searched again unseen.
 		reason := "not sent: " + rr.msg
 		if mediafiles.MoveSlot(ctx, m.Store, r.Job.Subject.ID, mediafiles.SlotNeedsADecision, reason, domain.Actor{Kind: "job", ID: r.Job.ID}) == nil {
-			m.publish("slot", map[string]any{"id": r.Job.Subject.ID, "state": mediafiles.SlotNeedsADecision, "reason": reason})
+			m.publish("slot", map[string]any{"id": r.Job.Subject.ID, "state": mediafiles.SlotNeedsADecision, "reason": reason, "not_sent": true})
 			m.notSentEvent(ctx, r.Job.Subject.ID, int64(relID), rr.msg, domain.Actor{Kind: "job", ID: r.Job.ID})
 		}
 		r.SetResult(map[string]any{"not_sent": rr.msg})
@@ -182,9 +184,20 @@ func (m *Manager) Grab(ctx context.Context, slotID, releaseID int64, by domain.A
 	if sl.ChosenReleaseID == nil || *sl.ChosenReleaseID != releaseID {
 		return 0, staleGrab{"the Slot is no longer chosen for this Release"}
 	}
+	if mediafiles.SlotLookOnly(ctx, db, slotID) {
+		return 0, staleGrab{mediafiles.ErrLookOnly.Error()}
+	}
 	all, err := database.Select[domain.Downloader](ctx, db, "downloaders", "protocol = ? AND removed = 0 ORDER BY priority, id", rel.Protocol)
 	if err != nil {
 		return 0, err
+	}
+	if rel.Protocol != "torrent" && rel.Protocol != "usenet" {
+		// A plugin's own type goes only to that same plugin's Downloader.
+		var src domain.Source
+		if err := database.Get(ctx, db, "sources", rel.SourceID, &src); err != nil {
+			return 0, err
+		}
+		all = slices.DeleteFunc(all, func(d domain.Downloader) bool { return d.Adapter != "plugin" || d.URL != src.URL })
 	}
 
 	hash := ""
@@ -461,6 +474,31 @@ func (m *Manager) Grab(ctx context.Context, slotID, releaseID int64, by domain.A
 // never be sent, and searches the Slot again at once. A Slot that moved on
 // meanwhile is left as it is.
 func (m *Manager) giveUp(ctx context.Context, slotID, releaseID int64, reason string, turnDown bool, by domain.Actor) {
+	m.giveUpOne(ctx, slotID, releaseID, reason, turnDown, by)
+	// A season pack is one grab for many Slots: the others chosen for the same
+	// Release would wait forever for a send that will not come.
+	rows, err := m.Store.Read().QueryContext(ctx, `SELECT id FROM slots WHERE state = 'chosen' AND chosen_release_id = ? AND id <> ?
+		AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'grab' AND j.state IN ('queued', 'running')
+			AND json_extract(j.subject, '$.id') = slots.id AND json_extract(j.params, '$.release_id') = ?)
+		AND NOT EXISTS (SELECT 1 FROM downloader_attempts a WHERE a.state = 'pending' AND a.release_id = ?
+			AND EXISTS (SELECT 1 FROM json_each(a.slot_snapshots) x WHERE json_extract(x.value, '$.id') = slots.id))`, releaseID, slotID, releaseID, releaseID)
+	if err != nil {
+		return
+	}
+	var rest []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			rest = append(rest, id)
+		}
+	}
+	rows.Close()
+	for _, id := range rest {
+		m.giveUpOne(ctx, id, releaseID, reason, false, by)
+	}
+}
+
+func (m *Manager) giveUpOne(ctx context.Context, slotID, releaseID int64, reason string, turnDown bool, by domain.Actor) {
 	freed := false
 	err := m.Store.Write(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, "UPDATE slots SET chosen_release_id = NULL WHERE id = ? AND state = 'chosen' AND chosen_release_id = ?", slotID, releaseID)
@@ -483,7 +521,7 @@ func (m *Manager) giveUp(ctx context.Context, slotID, releaseID int64, reason st
 	if err != nil || !freed {
 		return
 	}
-	m.publish("slot", map[string]any{"id": slotID, "state": mediafiles.SlotWanted, "reason": reason})
+	m.publish("slot", map[string]any{"id": slotID, "state": mediafiles.SlotWanted, "reason": reason, "not_sent": true})
 	m.notSentEvent(ctx, slotID, releaseID, reason, by)
 	if turnDown && m.OnFailed != nil {
 		m.OnFailed(ctx, slotID)
@@ -569,14 +607,14 @@ func savePackFiles(ctx context.Context, s *database.Store, id int64, files []dom
 
 // packSlotsWanted says every Slot of a pack file is wanted and its episode
 
-// and season are kept up to date.
+// and season are kept up to date, or the Slot itself wants it.
 func packSlotsWanted(ctx context.Context, db *sql.DB, slotIDs []int64) (bool, error) {
 	if len(slotIDs) == 0 {
 		return false, nil
 	}
 	var n int
 	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM slots s JOIN items i ON i.id = s.item_id LEFT JOIN parts p ON p.id = i.part_id
-		WHERE s.id IN (SELECT value FROM json_each(?)) AND s.state = 'wanted' AND i.keep_up_to_date = 1 AND (p.id IS NULL OR p.keep_up_to_date = 1)`, jsonIDs(slotIDs)).Scan(&n)
+		WHERE s.id IN (SELECT value FROM json_each(?)) AND s.state = 'wanted' AND COALESCE(s.keep_up_to_date, i.keep_up_to_date = 1 AND (p.id IS NULL OR p.keep_up_to_date = 1)) = 1`, jsonIDs(slotIDs)).Scan(&n)
 	return n == len(slotIDs), err
 }
 
@@ -672,6 +710,12 @@ func PackTitles(ctx context.Context, db *sql.DB) ([]int64, error) {
 // waits for the choice, no Download follows it and no send to a Downloader is
 // pending. Pending sends to a Downloader that was removed are closed first, so
 // their Slots are freed too. Each goes back to wanted with the reason.
+//
+// An album or season pack chosen for several Slots has one grab Job, named
+// after its first Slot; the others are attached from the Release's pick list
+// when it is sent. So a waiting grab Job for the same Release covers every Slot
+// on that list, however long it waits in the queue: freeing them would leave
+// the Download with the first Slot only.
 func (m *Manager) settleLostChoices(ctx context.Context) {
 	now := m.now()
 	if err := m.Store.Write(ctx, func(tx *sql.Tx) error {
@@ -682,9 +726,12 @@ func (m *Manager) settleLostChoices(ctx context.Context) {
 		log.Printf("downloads: could not close sends to removed Downloaders: %v", err)
 	}
 	rows, err := m.Store.Read().QueryContext(ctx, `SELECT s.id, s.chosen_release_id FROM slots s
-		WHERE s.state = 'chosen' AND s.chosen_release_id IS NOT NULL AND s.active_download_id IS NULL AND s.updated_at <= ?
+		WHERE s.state = 'chosen' AND s.chosen_release_id IS NOT NULL AND s.updated_at <= ?
+		AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.id = s.active_download_id AND d.state IN (`+activeStates+`))
 		AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'grab' AND j.state IN ('queued', 'running')
-			AND json_extract(j.subject, '$.id') = s.id AND json_extract(j.params, '$.release_id') = s.chosen_release_id)
+			AND json_extract(j.params, '$.release_id') = s.chosen_release_id
+			AND (json_extract(j.subject, '$.id') = s.id OR EXISTS (SELECT 1 FROM releases r, json_each(r.verdict, '$.pick_slot_ids') p
+				WHERE r.id = s.chosen_release_id AND p.value = s.id)))
 		AND NOT EXISTS (SELECT 1 FROM downloader_attempts a WHERE a.state = 'pending' AND a.release_id = s.chosen_release_id
 			AND EXISTS (SELECT 1 FROM json_each(a.slot_snapshots) x WHERE json_extract(x.value, '$.id') = s.id))
 		AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.release_id = s.chosen_release_id AND d.state IN (`+activeStates+`)

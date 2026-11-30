@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,7 +36,7 @@ type upgrade struct {
 
 func plainStep(s string) string { return strings.ReplaceAll(s, "_", " ") }
 
-func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver mediafiles.Version, d domain.Download, plan []mediafiles.PlanStep, cands []Candidate, fakes fakeRules, minutes int) (upgrade, error) {
+func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver mediafiles.Version, d domain.Download, root string, plan []mediafiles.PlanStep, cands []Candidate, fakes fakeRules, minutes int, original string) (upgrade, error) {
 	u := upgrade{facts: map[string]map[string]any{}}
 	var pr mediafiles.PickRules
 	if err := database.Get(ctx, db, "pick_rules", ver.PickRulesID, &pr); err != nil {
@@ -70,6 +71,16 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			plan[i].Why = append(plan[i].Why, u.copyWhy)
 			continue
 		}
+		if sourceNotPresent(root, cands, plan[i].SourceFile) {
+			plan[i].Method, plan[i].TargetPath = "refuse", ""
+			plan[i].Why = append(plan[i].Why, NotPresentYetWhy)
+			continue
+		}
+		if copyInProgress(cands, plan[i].SourceFile) {
+			plan[i].Method, plan[i].TargetPath = "refuse", ""
+			plan[i].Why = append(plan[i].Why, CopyingWhy)
+			continue
+		}
 		if IsStreamFile(plan[i].SourceFile) {
 			u.facts[plan[i].SourceFile] = map[string]any{}
 			name := strings.TrimSuffix(filepath.Base(plan[i].SourceFile), filepath.Ext(plan[i].SourceFile))
@@ -77,6 +88,11 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 				u.lie = why
 				plan[i].Method, plan[i].TargetPath = "refuse", ""
 				plan[i].Why = append(plan[i].Why, why)
+				continue
+			}
+			if u.old != nil {
+				id := u.old.ID
+				plan[i].ReplacesFileID = &id
 			}
 			continue
 		}
@@ -108,7 +124,7 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 		why, err := fakes.fakeFileOf(plan[i].SourceFile, false, minutes, u.relName)
 		if err != nil {
 			plan[i].Method, plan[i].TargetPath = "refuse", ""
-			plan[i].Why = append(plan[i].Why, unreadable(err))
+			plan[i].Why = append(plan[i].Why, unreadable(plan[i].SourceFile, err))
 			continue
 		}
 		if why == "" {
@@ -127,6 +143,16 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			plan[i].Method, plan[i].TargetPath = "refuse", ""
 			plan[i].Why = append(plan[i].Why, why)
 			continue
+		}
+		if fakes.on {
+			langs := append(slices.Clone(u.rules.Language.Wanted), NameLanguages(plan[i].SourceFile)...)
+			langs = append(langs, releasename.Parse(u.relName, releasename.Hints{}).Languages...)
+			if why := heldWhy(facts, minutes, original, langs); why != "" {
+				u.copyWhy = why
+				plan[i].Method, plan[i].TargetPath = "refuse", ""
+				plan[i].Why = append(plan[i].Why, why)
+				continue
+			}
 		}
 		if u.old != nil {
 			id := u.old.ID
@@ -159,7 +185,7 @@ func lieOf(name, relName string, hasOld bool, oldName string, rules mediafiles.P
 	}
 	sure := releasename.Parse(name, releasename.Hints{}).Source.Conf == releasename.Sure
 	if fIdx >= 0 && sure && hasOld {
-		if oStep, oIdx := mediafiles.StepOf(oldName, rules); oIdx > fIdx {
+		if oStep, oIdx := mediafiles.StepOf(oldName, rules); mediafiles.RankStep(rules, oIdx) > mediafiles.RankStep(rules, fIdx) {
 			return fmt.Sprintf("file is %s, lower than the copy in place (%s)", plainStep(fStep), plainStep(oStep))
 		}
 	}
@@ -272,7 +298,10 @@ var (
 	losslessExts = map[string]bool{".flac": true, ".wav": true, ".aiff": true, ".aif": true, ".ape": true, ".wv": true, ".dsf": true, ".dff": true, ".alac": true, ".tak": true}
 )
 
-var renameFile = os.Rename
+// renameFile never replaces a file at the target. A plain rename does on
+// Linux, so putting an old copy back over a spot a new copy already took
+// would destroy the new one.
+var renameFile = renameNoReplace
 
 var crashAt func(stage string) error
 
@@ -295,6 +324,7 @@ func holdPath(libPath, rel string, now time.Time) (string, error) {
 // HoldPath returns where a replaced file is held.
 func HoldPath(libPath, rel string, now time.Time) (string, error) { return holdPath(libPath, rel, now) }
 
+// moveFile moves from to to and never replaces a file already at to.
 func moveFile(from, to string) error {
 	if err := os.MkdirAll(filepath.Dir(to), 0o777); err != nil {
 		return err
@@ -302,6 +332,9 @@ func moveFile(from, to string) error {
 	err := renameFile(from, to)
 	if err == nil || errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%s is taken; HolyArrs never replaces a file: %w", to, err)
 	}
 	if cerr := copyFile(from, to); cerr != nil {
 		return fmt.Errorf("rename failed (%v), copy failed (%v)", err, cerr)

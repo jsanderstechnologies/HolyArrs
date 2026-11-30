@@ -2,6 +2,7 @@ package downloads
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -52,7 +53,9 @@ type Qbittorrent struct {
 
 // qbitTorrent is one row of torrents/info. Pointer fields are the ones older clients leave out.
 type qbitTorrent struct {
-	Hash        string   `json:"hash"`
+	Hash string `json:"hash"`
+	// InfohashV1 differs from Hash for a hybrid torrent, which qBittorrent lists by its v2 hash.
+	InfohashV1  string   `json:"infohash_v1"`
 	Name        string   `json:"name"`
 	Category    string   `json:"category"`
 	SavePath    string   `json:"save_path"`
@@ -252,23 +255,31 @@ func (q *Qbittorrent) Get(ctx context.Context, id string) (Job, error) {
 
 // rootedFileNames reads file names that start with a slash, as some
 // qBittorrent-API clients send them, relative to the content path, and
-// rewrites them relative to the save path like qBittorrent's own. In a list
-// that mixes both kinds, a plain name is read the same way unless it already
-// starts with the content folder. Names are left as they are when no name
-// starts with a slash or the content path is not inside the save path; a
-// climbing name keeps its ".." so the importer still refuses it.
+// rewrites them relative to the save path like qBittorrent's own. A content
+// path that ends with a separator is one the client itself called a folder, so
+// its bare file names are missing that folder and get it here: rdt-client
+// answers that way for every torrent, a single file included, where the folder
+// and the file in it share a name. In a list that mixes both kinds, a plain
+// name is read the same way unless it already starts with the content folder.
+// Names are left as they are when no name starts with a slash and the content
+// path is not a folder, when the content path is that one file, or when it is
+// not inside the save path; a climbing name keeps its ".." so the importer
+// still refuses it.
 func rootedFileNames(files []File, save, content string) []File {
 	if content == "" || save == "" {
 		return files
 	}
+	raw := strings.ReplaceAll(content, `\`, "/")
+	// The trailing separator is the client's own word that this is a folder.
+	folder := strings.HasSuffix(raw, "/")
 	rooted := false
 	for _, f := range files {
 		rooted = rooted || strings.HasPrefix(strings.ReplaceAll(f.Name, `\`, "/"), "/")
 	}
-	if !rooted {
+	if !rooted && !folder {
 		return files
 	}
-	s, c := path.Clean(strings.ReplaceAll(save, `\`, "/")), path.Clean(strings.ReplaceAll(content, `\`, "/"))
+	s, c := path.Clean(strings.ReplaceAll(save, `\`, "/")), path.Clean(raw)
 	prefix := ""
 	switch {
 	case c == s:
@@ -277,9 +288,11 @@ func rootedFileNames(files []File, save, content string) []File {
 	default:
 		return files
 	}
-	for _, f := range files {
-		if n := strings.ReplaceAll(f.Name, `\`, "/"); strings.HasPrefix(n, "/") && strings.TrimLeft(n, "/") == prefix {
-			prefix = "" // the content path is this one file
+	if !folder {
+		for _, f := range files {
+			if n := strings.ReplaceAll(f.Name, `\`, "/"); strings.HasPrefix(n, "/") && strings.TrimLeft(n, "/") == prefix {
+				prefix = "" // the content path is this one file
+			}
 		}
 	}
 	out := make([]File, len(files))
@@ -287,7 +300,14 @@ func rootedFileNames(files []File, save, content string) []File {
 		n := strings.ReplaceAll(f.Name, `\`, "/")
 		plain := !strings.HasPrefix(n, "/")
 		n = strings.TrimLeft(n, "/")
-		if prefix != "" && !(plain && (n == prefix || strings.HasPrefix(n, prefix+"/"))) {
+		// A name that already starts with the content folder is not prefixed
+		// again. Under a folder content path, a name equal to the folder is the
+		// file inside it, so that one still is.
+		there := strings.HasPrefix(n, prefix+"/")
+		if !folder {
+			there = there || n == prefix
+		}
+		if prefix != "" && !(plain && there) {
 			n = prefix + "/" + n
 		}
 		f.Name = n
@@ -407,7 +427,18 @@ func (q *Qbittorrent) doRaw(ctx context.Context, method, path string, form url.V
 	} else {
 		req.Header.Set("Referer", q.base)
 	}
+	// Ask for a plain answer. Left unset, Go adds "Accept-Encoding: gzip" by
+	// itself; a proxy in front of qBittorrent that also reads the answer
+	// (qui's client proxy) then gets gzip it does not unpack, and logs a
+	// parse error on every call.
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := q.http.Do(req)
+	// A closed idle connection fails one GET with EOF; a GET is safe to send again.
+	// A timeout is not retried, so a hung client is not waited on twice.
+	var te interface{ Timeout() bool }
+	if err != nil && method == http.MethodGet && ctx.Err() == nil && !(errors.As(err, &te) && te.Timeout()) {
+		resp, err = q.http.Do(req.Clone(ctx))
+	}
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {
@@ -421,12 +452,30 @@ func (q *Qbittorrent) doRaw(ctx context.Context, method, path string, form url.V
 	if path == "sync/maindata" || path == "torrents/info" {
 		limit = 64 << 20
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	// With Accept-Encoding set by hand Go no longer unpacks gzip by itself.
+	// A server that packs the answer anyway is still read, and the cap keeps
+	// counting unpacked bytes. An empty answer marked gzip stays empty.
+	var src io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, err := gzip.NewReader(resp.Body)
+		switch {
+		case err == nil:
+			defer gz.Close()
+			src = gz
+		case !errors.Is(err, io.EOF):
+			return 0, nil, fmt.Errorf("qbittorrent %s: %w", path, err)
+		}
+	}
+	b, _ := io.ReadAll(io.LimitReader(src, limit+1))
 	if int64(len(b)) > limit {
 		return 0, nil, fmt.Errorf("qbittorrent %s: %w", path, ErrTooLarge)
 	}
 	code := resp.StatusCode
-	if code >= 400 {
+	// rdt-client and other .NET stand-ins answer a lapsed session with an empty
+	// Kestrel 403, the same as qBittorrent's own 403, so it signs in again.
+	// Sonarr and its family answer 401 there, so they are still caught.
+	kestrel403 := code == http.StatusForbidden && doctor.Who(resp.Header, b) == "kestrel"
+	if code >= 400 && !kestrel403 {
 		// Another app on the port is not a key or path problem.
 		if e := doctor.Other(resp.Header, b, "qbittorrent"); e != nil {
 			return code, nil, fmt.Errorf("qbittorrent %s: %w", path, e)
@@ -470,17 +519,29 @@ func jobFromTorrent(t qbitTorrent) Job {
 	if eta >= 8640000 || eta < 0 {
 		eta = 0
 	}
-	state, save := qbitState(t.State), t.SavePath
+	state, save, detail := qbitState(t.State), t.SavePath, t.State
 	if state == StateFinished && t.stillIncomplete() {
 		save = t.DownloadPath
+		if t.DoneOn > 0 && time.Since(time.Unix(t.DoneOn, 0)) < moveWait {
+			// The client moves the data to the save folder next; import once it is there.
+			state, detail = StateQueued, "moving"
+		}
 	}
-	return Job{ID: strings.ToLower(t.Hash), Name: t.Name, Category: t.Category, SavePath: save, ContentPath: t.ContentPath,
-		Size: t.Size, Progress: t.Progress, Speed: t.DLSpeed, UpSpeed: max(t.UPSpeed, 0), Seeds: max(t.NumSeeds, 0), Peers: max(t.NumLeechs, 0), SeedsTotal: max(t.NumComplete, 0), PeersTotal: max(t.NumIncompl, 0), ETA: eta, State: state, Detail: t.State,
+	alt := strings.ToLower(t.InfohashV1)
+	if alt == strings.ToLower(t.Hash) {
+		alt = ""
+	}
+	return Job{ID: strings.ToLower(t.Hash), AltID: alt, Name: t.Name, Category: t.Category, SavePath: save, ContentPath: t.ContentPath,
+		Size: t.Size, Progress: t.Progress, Speed: t.DLSpeed, UpSpeed: max(t.UPSpeed, 0), Seeds: max(t.NumSeeds, 0), Peers: max(t.NumLeechs, 0), SeedsTotal: max(t.NumComplete, 0), PeersTotal: max(t.NumIncompl, 0), ETA: eta, State: state, Detail: detail,
 		AddedAt: max(t.AddedOn, 0), Ratio: max(t.Ratio, 0), Limits: t.limits(),
 		DoneAt: max(t.DoneOn, 0), QueuePos: max(t.QueuePos, 0), Tracker: HostOnly(t.Tracker), TrackerProblem: t.problem(),
 		LimitDown: max(t.DLLimit, 0), LimitUp: max(t.UPLimit, 0),
 		LastActivity: max(t.LastAct, 0), SeedingTime: max(t.SeedTime, 0), SeenComplete: max(t.SeenDone, 0), Uploaded: max(t.Uploaded, 0), TimeActive: max(t.TimeActive, 0), Availability: t.avail()}
 }
+
+// moveWait is how long a finished torrent may sit in the temporary folder
+// before it is imported from there: past it the client is not moving it.
+const moveWait = 15 * time.Minute
 
 // stillIncomplete spots a finished torrent whose data still sits in the temporary folder, because the client has not moved it yet. Then the save path is the temporary one.
 func (t qbitTorrent) stillIncomplete() bool {

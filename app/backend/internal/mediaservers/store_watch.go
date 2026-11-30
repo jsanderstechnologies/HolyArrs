@@ -43,6 +43,9 @@ func SetWatchHistory(ctx context.Context, s *database.Store, on bool, by domain.
 		if _, err := tx.Exec("DELETE FROM watch_state"); err != nil {
 			return err
 		}
+		if _, err := tx.Exec("DELETE FROM trakt_watch_state"); err != nil {
+			return err
+		}
 		var read []string
 		if err := database.EachSetting(ctx, tx, watchGroup, func(k, _ string) {
 			if strings.HasPrefix(k, watchReadKey) {
@@ -105,6 +108,8 @@ func replaceWatchState(ctx context.Context, s *database.Store, serverID int64, r
 
 // WatchedPerson is what one account on one media server watched.
 type WatchedPerson struct {
+	// Key is unique per row (server id and account id): names can repeat.
+	Key        string `json:"key"`
 	Server     string `json:"server"`
 	ServerKind string `json:"server_kind"`
 	// Name is the account's name on the media server.
@@ -139,7 +144,7 @@ type watchReader interface {
 func watchedRows(ctx context.Context, q watchReader) (WatchedSummary, error) {
 	out := WatchedSummary{Enabled: WatchHistoryOn(ctx, q), People: []WatchedPerson{}}
 	var readAt sql.NullString
-	if err := q.QueryRowContext(ctx, "SELECT max(read_at) FROM watch_state").Scan(&readAt); err != nil {
+	if err := q.QueryRowContext(ctx, "SELECT max(read_at) FROM (SELECT read_at FROM watch_state UNION ALL SELECT read_at FROM trakt_watch_state)").Scan(&readAt); err != nil {
 		return out, err
 	}
 	// The newest whole read of a server still here, rows or not.
@@ -147,7 +152,7 @@ func watchedRows(ctx context.Context, q watchReader) (WatchedSummary, error) {
 	if err != nil {
 		return out, err
 	}
-	here := map[string]bool{}
+	here := map[string]bool{traktReadKey: true}
 	for _, m := range ms {
 		here[watchReadKey+strconv.FormatInt(m.ID, 10)] = true
 	}
@@ -161,7 +166,7 @@ func watchedRows(ctx context.Context, q watchReader) (WatchedSummary, error) {
 	if readAt.Valid {
 		out.ReadAt = &readAt.String
 	}
-	rows, err := q.QueryContext(ctx, `SELECT ms.name, ms.kind, ws.account_key, max(ws.account_name),
+	rows, err := q.QueryContext(ctx, `SELECT ws.media_server_id, ms.name, ms.kind, ws.account_key, max(ws.account_name),
 		sum(ws.kind = 'movie'), count(DISTINCT CASE WHEN ws.kind = 'episode' THEN ws.title_id END), sum(ws.kind = 'episode'), sum(ws.plays), max(ws.last_watched_at)
 		FROM watch_state ws JOIN media_servers ms ON ms.id = ws.media_server_id
 		GROUP BY ws.media_server_id, ws.account_key ORDER BY 8 DESC, 4`)
@@ -172,15 +177,22 @@ func watchedRows(ctx context.Context, q watchReader) (WatchedSummary, error) {
 	for rows.Next() {
 		var p WatchedPerson
 		var last sql.NullString
-		if err := rows.Scan(&p.Server, &p.ServerKind, &p.account, &p.Name, &p.Movies, &p.Shows, &p.Episodes, &p.Plays, &last); err != nil {
+		var server int64
+		if err := rows.Scan(&server, &p.Server, &p.ServerKind, &p.account, &p.Name, &p.Movies, &p.Shows, &p.Episodes, &p.Plays, &last); err != nil {
 			return out, err
 		}
+		p.Key = strconv.FormatInt(server, 10) + "/" + p.account
 		if last.Valid {
 			p.LastWatchedAt = &last.String
 		}
 		out.People = append(out.People, p)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	trakt, err := traktWatchedRows(ctx, q)
+	out.People = append(out.People, trakt...)
+	return out, err
 }
 
 // watchAccount is one account on one media server.
@@ -225,7 +237,7 @@ func WatchedByAnyone(ctx context.Context, q watchReader) (AnyoneWatched, error) 
 	if !out.Enabled {
 		return out, nil
 	}
-	rows, err := q.QueryContext(ctx, "SELECT DISTINCT title_id FROM watch_state ORDER BY title_id")
+	rows, err := q.QueryContext(ctx, "SELECT title_id FROM watch_state UNION SELECT title_id FROM trakt_watch_state ORDER BY title_id")
 	if err != nil {
 		return out, err
 	}

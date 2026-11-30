@@ -61,7 +61,7 @@ func EpisodeSlotTx(ctx context.Context, tx *sql.Tx, versionID, itemID int64) (Ep
 	var es EpisodeSlot
 	var id int64
 	err := tx.QueryRowContext(ctx, `SELECT s.id, i.dropped_at IS NOT NULL FROM slots s JOIN items i ON i.id = s.item_id
-		WHERE s.version_id = ? AND s.item_id = ? AND i.kind = 'episode'`, versionID, itemID).Scan(&id, &es.Dropped)
+		WHERE s.version_id = ? AND s.item_id = ? AND i.kind IN ('episode', 'track')`, versionID, itemID).Scan(&id, &es.Dropped)
 	if errors.Is(err, sql.ErrNoRows) {
 		return es, ErrNotThisVersion
 	}
@@ -103,6 +103,16 @@ func LinkFileInPlaceTx(ctx context.Context, tx *sql.Tx, fileID int64, slotIDs []
 	return nil
 }
 
+// SetFileQualityTx writes the Quality a File's name and facts give.
+func SetFileQualityTx(ctx context.Context, tx *sql.Tx, fileID int64, q Quality) error {
+	raw, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE files SET quality = json(?) WHERE id = ?`, string(raw), fileID)
+	return err
+}
+
 // UnlinkFileTx turns a File back into a found note with the reason: the
 // Slots it filled are empty again. Nothing on disk changes.
 func UnlinkFileTx(ctx context.Context, tx *sql.Tx, fileID int64, reason string, now time.Time, by database.Actor) error {
@@ -113,6 +123,21 @@ func UnlinkFileTx(ctx context.Context, tx *sql.Tx, fileID int64, reason string, 
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE files SET slot_ids = '[]', origin = 'found', leftover_reason = ?, updated_at = ?, updated_by = ? WHERE id = ?`, reason, at, actorJSON(by), fileID)
 	return err
+}
+
+// UnlinkMissingTx turns a File marked missing, and not protected, back into
+// a found note so its Slots are free for a new copy; the row stays so
+// the file can come back. It reports whether it freed the Slots.
+func UnlinkMissingTx(ctx context.Context, tx *sql.Tx, fileID int64, now time.Time, by database.Actor) (bool, error) {
+	var state string
+	var protected bool
+	if err := tx.QueryRowContext(ctx, "SELECT state, protected FROM files WHERE id = ?", fileID).Scan(&state, &protected); err != nil {
+		return false, err
+	}
+	if state != "missing" || protected {
+		return false, nil
+	}
+	return true, UnlinkFileTx(ctx, tx, fileID, "missing_from_disk", now, by)
 }
 
 // UnlinkVersionFilesTx turns every main File of the Version that fills a

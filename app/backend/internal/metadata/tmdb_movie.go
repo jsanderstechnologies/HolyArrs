@@ -30,11 +30,7 @@ type tmdbMovie struct {
 		} `json:"titles"`
 	} `json:"alternative_titles,omitempty"`
 	Translations *struct {
-		List []struct {
-			Data struct {
-				Title string `json:"title"`
-			} `json:"data"`
-		} `json:"translations"`
+		List []tmdbTranslation `json:"translations"`
 	} `json:"translations,omitempty"`
 	ReleaseDates *struct {
 		Results []struct {
@@ -285,14 +281,16 @@ func (m tmdbMovie) movieWithCollection(images string, collectionKnown bool) Movi
 	}
 	out.Rating = m.certification()
 	out.OtherNames = append(out.OtherNames, m.OriginalTitle)
-	if m.AltTitles != nil {
-		for _, a := range m.AltTitles.Titles {
-			out.OtherNames = append(out.OtherNames, a.Title)
-		}
-	}
+	// Translations first: they are the names local trackers use, and the
+	// list is capped, so a long list of other spellings must not push them out.
 	if m.Translations != nil {
 		for _, tr := range m.Translations.List {
 			out.OtherNames = append(out.OtherNames, tr.Data.Title)
+		}
+	}
+	if m.AltTitles != nil {
+		for _, a := range m.AltTitles.Titles {
+			out.OtherNames = append(out.OtherNames, a.Title)
 		}
 	}
 	return out

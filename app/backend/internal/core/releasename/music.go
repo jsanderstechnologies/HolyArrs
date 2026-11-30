@@ -196,8 +196,8 @@ func parseMusic(name string, h Hints) Result {
 	r.Music = m
 	flags := map[string]bool{}
 	s := strings.TrimSpace(name)
-	if loc := reSitePrefix.FindStringIndex(s); loc != nil {
-		s = s[loc[1]:]
+	if n := sitePrefixLen(s); n > 0 {
+		s = s[n:]
 		flags["site_prefix"] = true
 	}
 	// Extensions at the end: a program after an audio or video one hides a

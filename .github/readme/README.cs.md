@@ -23,7 +23,7 @@
 <p align="center"><a href="https://holyarrs.com/sponsor"><img src="https://holyarrs.com/sponsors/banner.gif" alt="Sponsors"></a></p>
 
 > [!NOTE]
-> **HolyArrs 1.2.0: červená tečka ukáže, co chce pozornost, a test připojení pojmenuje přesný problém.** Štítky v Plexu pro vyžádané tituly, názvy ve vašem jazyce a přes 30 oprav. Propojte aplikace přes MCP s klíči pod vaší kontrolou. [Co je nového](https://holyarrs.com/whats-new/)
+> **HolyArrs 1.3.2: ruční import souborů z Knihovny.** Soubory filmů se před importem kontrolují na délku, obraz a zvuk, k tomu spousta oprav. [Co je nového](https://holyarrs.com/whats-new/)
 
 > Každý plakát, trailer i hodnocení ve tvém HolyArrs pochází ze serveru, který sám provozuji a platím, aby zůstal zdarma pro všechny. Pokud ti HolyArrs udělal filmový večer o něco lepší, sponzorství nám všem udrží světla zapnutá 💛
 >
@@ -374,7 +374,7 @@ Image nemá shell, takže `docker exec -it holyarrs /bin/bash` nefunguje. Vlastn
 - Zamčený účet vlastníka:
 
     ```sh
-    docker exec -i holyarrs /holyarrs reset-owner
+    docker exec -it holyarrs /holyarrs reset-owner
     ```
 
 - Číslo verze:

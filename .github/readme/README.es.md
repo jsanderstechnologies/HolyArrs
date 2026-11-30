@@ -23,7 +23,7 @@
 <p align="center"><a href="https://holyarrs.com/sponsor"><img src="https://holyarrs.com/sponsors/banner.gif" alt="Sponsors"></a></p>
 
 > [!NOTE]
-> **HolyArrs 1.2.0: un punto rojo muestra qué necesita atención, y las pruebas de conexión dicen el problema exacto.** Etiquetas de Plex para los títulos pedidos, nombres en tu idioma y más de 30 arreglos. Conecta apps por MCP con claves que tú controlas. [Novedades](https://holyarrs.com/whats-new/)
+> **HolyArrs 1.3.2: importa archivos a mano desde la Biblioteca.** Los archivos de películas se revisan (duración, vídeo y audio) antes de importarlos, y muchas correcciones. [Novedades](https://holyarrs.com/whats-new/)
 
 > Cada póster, tráiler y puntuación de tu HolyArrs viene de un servidor que mantengo y pago yo mismo, para que siga siendo gratis para todos. Si HolyArrs hizo tu noche de películas un poco mejor, patrocinarlo mantiene las luces encendidas para todos 💛
 >
@@ -374,7 +374,7 @@ La imagen no tiene shell, así que `docker exec -it holyarrs /bin/bash` no funci
 - Te quedaste fuera de la cuenta de propietario:
 
     ```sh
-    docker exec -i holyarrs /holyarrs reset-owner
+    docker exec -it holyarrs /holyarrs reset-owner
     ```
 
 - Número de versión:

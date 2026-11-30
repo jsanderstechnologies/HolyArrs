@@ -63,9 +63,13 @@ func cutFolder(p, folder string) (string, bool) {
 	return "", false
 }
 
-// windowsPath says whether p reads as a Windows path: a drive letter ("D:")
-// or a backslash.
+// windowsPath says whether p reads as a Windows path: a drive letter ("D:"),
+// a backslash, or a network share written with slashes ("//server/share"),
+// which matches the "\\server\share" a Downloader on Windows reports.
 func windowsPath(p string) bool {
+	if strings.HasPrefix(p, "//") {
+		return true
+	}
 	if len(p) >= 2 && p[1] == ':' && (p[0] >= 'a' && p[0] <= 'z' || p[0] >= 'A' && p[0] <= 'Z') {
 		return true
 	}
@@ -76,6 +80,34 @@ func windowsPath(p string) bool {
 func hasDotDot(p string) bool {
 	for _, part := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
 		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// InLinkPair says whether p, a path as HolyArrs sees it, lies in the "ours"
+// folder of a pair that places links.
+func InLinkPair(p string, maps []PathMap) bool {
+	if hasDotDot(p) {
+		return false
+	}
+	for _, m := range maps {
+		ours := strings.TrimRight(strings.TrimSpace(m.Ours), `/\`)
+		if !m.Link || ours == "" {
+			continue
+		}
+		if _, ok := cutFolder(p, ours); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// HasLinkPair says whether any pair places links.
+func HasLinkPair(maps []PathMap) bool {
+	for _, m := range maps {
+		if m.Link {
 			return true
 		}
 	}

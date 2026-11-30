@@ -268,16 +268,17 @@ func resolveQualities(ctx context.Context, db querier, set Settings) (QualityLis
 }
 
 // offered are the lines of kind p may ask for: shown, ready and allowed by
-// p's own choice, in order. A Kid gets the first one only. With none left
+// p's own choice, in order; the 4K line only with the ask_four_k
+// permission. A Kid gets the first one only. With none left
 // and no choice of p's own, the first line stands in; with a choice, nothing.
 func offered(lines []QualityLine, p Person, kind string) []QualityLine {
 	out := []QualityLine{}
 	for _, l := range lines {
-		if !l.Hidden && l.Ready && p.mayPick(kind, l.ID) {
+		if !l.Hidden && l.Ready && p.mayPick(kind, l.ID) && (l.ID != QualityFourK || !p.NoFourK) {
 			out = append(out, l)
 		}
 	}
-	if len(out) == 0 && len(lines) > 0 && p.mayPick(kind, "") {
+	if len(out) == 0 && len(lines) > 0 && p.mayPick(kind, "") && (lines[0].ID != QualityFourK || !p.NoFourK) {
 		out = lines[:1]
 	}
 	if p.MaxRating != "" && len(out) > 1 {

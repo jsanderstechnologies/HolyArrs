@@ -135,6 +135,24 @@ test('Needs a decision says why and offers every choice in the row\'s details; s
 	await expect(decideChip()).toHaveAttribute('data-count', '0', { timeout: 30_000 });
 });
 
+test('A link to a tab, followed while the page is open, picks that tab every time (#940)', async () => {
+	await page.goto('/downloads');
+	const tab = (k: string) => page.locator(`[data-testid="rail-item"][data-key="${k}"]`);
+	const follow = () => page.evaluate(() => {
+		const a = Object.assign(document.createElement('a'), { href: '/downloads?show=problems.decide' });
+		document.body.append(a);
+		a.click();
+		a.remove();
+	});
+	for (let i = 0; i < 2; i++) {
+		await tab('active').click();
+		await expect(tab('active')).toHaveAttribute('aria-selected', 'true');
+		await follow();
+		await expect(tab('problems')).toHaveAttribute('aria-selected', 'true');
+		await expect(decideChip()).toHaveAttribute('aria-selected', 'true');
+	}
+});
+
 test('both screens pass the accessibility scan and fit a phone', async ({ browser }) => {
 	for (const scheme of ['light', 'dark'] as const) {
 		const ctx = await browser.newContext({ colorScheme: scheme });
@@ -164,4 +182,17 @@ test('both screens pass the accessibility scan and fit a phone', async ({ browse
 	await expect(p.getByRole('heading', { level: 1, name: 'Downloads' })).toBeVisible();
 	await noSidewaysScroll(p);
 	await phone.close();
+});
+
+test('a failed download its Downloader no longer has can still be removed (#695)', async () => {
+	// Mark failed in downloaders.spec.ts left Iron Lullaby's 1080p copy failed
+	// and already deleted from qBittorrent.
+	await page.goto('/downloads');
+	const failed = page.locator('[data-testid="dl-table-row"][data-phase="failed"]').filter({ hasText: 'Iron Lullaby' });
+	await expect(failed).toHaveCount(1);
+	await openRow(failed);
+	await pane().getByTestId('dl-panel-remove').click();
+	await page.getByTestId('dl-remove-confirm').click();
+	await expect(page.getByText('Download removed')).toBeVisible();
+	await expect(failed).toHaveCount(0);
 });

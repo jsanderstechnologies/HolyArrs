@@ -49,6 +49,8 @@ export interface TitleDetails {
 	hidden?: boolean;
 	/** The hides that cover it, for owners and admins. */
 	hides?: Hide[];
+	/** The media servers holding it in a library counted as owned. */
+	ownedOn?: string[];
 }
 
 // Kept so a title page can paint at once from what search already knew.
@@ -95,21 +97,37 @@ export function fromMetadata(kind: DetailKind, tmdb: string, raw: Raw): TitleDet
 			})
 			.filter((s) => s.tmdb && s.name),
 		titleId: num(raw.title_id),
+		ownedOn: Array.isArray(raw.owned_on) && raw.owned_on.length ? raw.owned_on.filter((x): x is string => typeof x === 'string') : undefined,
 		hidden: raw.hidden === true || undefined,
 		hides: Array.isArray(raw.hides) ? (raw.hides as Hide[]) : undefined
 	};
 }
 
 export function fromMovie(m: LookupMovie): TitleDetails {
-	return { kind: 'movie', tmdb: m.ids.tmdb ?? '', name: m.name, year: num(m.year), overview: m.overview || undefined, poster: m.poster, genres: [], runtime: num(m.runtime), cast: [], similar: [], titleId: m.title_id, neverAdd: m.never_add, ask: m.ask, ask4k: m.ask_4k, has4k: m.has_4k, movie: m, hidden: m.hidden || undefined };
+	return { kind: 'movie', tmdb: m.ids.tmdb ?? '', name: m.name, year: num(m.year), overview: m.overview || undefined, poster: m.poster, genres: [], runtime: num(m.runtime), cast: [], similar: [], titleId: m.title_id, neverAdd: m.never_add, ask: m.ask, ask4k: m.ask_4k, has4k: m.has_4k, movie: m, hidden: m.hidden || undefined, ownedOn: m.owned_on };
 }
 export function fromShow(s: LookupShow): TitleDetails {
-	return { kind: 'show', tmdb: s.ids.tmdb ?? '', name: s.name, year: num(s.year), overview: s.overview || undefined, poster: s.poster, genres: [], runtime: num(s.runtime), network: s.network, cast: [], similar: [], titleId: s.title_id, neverAdd: s.never_add, ask: s.ask, show: s, hidden: s.hidden || undefined };
+	return { kind: 'show', tmdb: s.ids.tmdb ?? '', name: s.name, year: num(s.year), overview: s.overview || undefined, poster: s.poster, genres: [], runtime: num(s.runtime), network: s.network, cast: [], similar: [], titleId: s.title_id, neverAdd: s.never_add, ask: s.ask, show: s, hidden: s.hidden || undefined, ownedOn: s.owned_on };
 }
 
-export async function loadDetails(get: Get, kind: DetailKind, tmdb: string, signal?: AbortSignal, onMeta?: (meta: TitleDetails) => void): Promise<TitleDetails | null> {
+// A details read the server or a proxy could not answer (0, 5xx) is asked once more after this wait, then the page says so with Retry.
+export const DETAILS_RETRY_MS = 1500;
+const passing = (e: unknown) => e instanceof ApiError && (e.status === 0 || e.status >= 500);
+const pause = (ms: number, signal?: AbortSignal) =>
+	new Promise<void>((done, fail) => {
+		if (signal?.aborted) return fail(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+		const t = setTimeout(done, ms);
+		signal?.addEventListener('abort', () => (clearTimeout(t), fail(signal.reason ?? new DOMException('Aborted', 'AbortError'))), { once: true });
+	});
+
+export async function loadDetails(get: Get, kind: DetailKind, tmdb: string, signal?: AbortSignal, onMeta?: (meta: TitleDetails) => void, retryMs = DETAILS_RETRY_MS): Promise<TitleDetails | null> {
+	const path = `/metadata/${kind}/${encodeURIComponent(tmdb)}`;
 	// Both asks start together; the lookup is settled below so its failure is never unhandled while metadata is awaited.
-	const metaAsk = get<Raw>(`/metadata/${kind}/${encodeURIComponent(tmdb)}`, signal);
+	const metaAsk = get<Raw>(path, signal).catch(async (e: unknown) => {
+		if (!passing(e)) throw e;
+		await pause(retryMs, signal);
+		return get<Raw>(path, signal);
+	});
 	const term = encodeURIComponent(`tmdb:${tmdb}`);
 	const lookup: Promise<TitleDetails | null> =
 		kind === 'movie'
@@ -139,7 +157,7 @@ export async function loadDetails(get: Get, kind: DetailKind, tmdb: string, sign
 	else if (!meta || signal?.aborted) throw r.e;
 	if (!meta) return found;
 	if (!found) return meta;
-	return { ...found, ...meta, name: meta.name || found.name, overview: meta.overview ?? found.overview, poster: meta.poster ?? found.poster, year: meta.year ?? found.year, titleId: found.titleId ?? meta.titleId, neverAdd: found.neverAdd, ask: found.ask, ask4k: found.ask4k, has4k: found.has4k, movie: found.movie, show: found.show, hidden: meta.hidden || found.hidden, hides: meta.hides };
+	return { ...found, ...meta, name: meta.name || found.name, overview: meta.overview ?? found.overview, poster: meta.poster ?? found.poster, year: meta.year ?? found.year, titleId: found.titleId ?? meta.titleId, neverAdd: found.neverAdd, ask: found.ask, ask4k: found.ask4k, has4k: found.has4k, movie: found.movie, show: found.show, hidden: meta.hidden || found.hidden, hides: meta.hides, ownedOn: meta.ownedOn ?? found.ownedOn };
 }
 
 export function fourKOffer(d: Pick<TitleDetails, 'kind' | 'titleId' | 'neverAdd' | 'ask' | 'ask4k' | 'has4k'>): 'ask' | 'asked' | null {

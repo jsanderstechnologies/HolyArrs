@@ -38,7 +38,7 @@ func (m *Manager) doneRemovable(ctx context.Context, dr domain.Downloader, d dom
 	} else if running {
 		return ErrImporting
 	}
-	if settled, err := mediafiles.ImportSettled(ctx, m.Store.Read(), d.ID); err != nil {
+	if settled, err := mediafiles.ImportSettled(ctx, m.Store.Read(), d.ID, d.SlotIDs); err != nil {
 		return err
 	} else if settled {
 		c.TurnDown, c.SearchAgain = false, false
@@ -71,6 +71,11 @@ func (m *Manager) doneKeepWhy(ctx context.Context, dr domain.Downloader, d domai
 // to delete that may only go once the Downloader says where they are.
 const removalCheckLater = 2
 
+// removalAfterSeeding is the removal_pending value of a finished torrent
+// whose import was refused: Remove after seeding takes it, with its files,
+// once seeding is done, and the removal retries leave it alone.
+const removalAfterSeeding = 3
+
 // laterKeepWhy runs the keep check for a removal queued with
 // removalCheckLater. ok is false while the Downloader still cannot say.
 func (m *Manager) laterKeepWhy(ctx context.Context, e Engine, dr domain.Downloader, external string) (why string, ok bool) {
@@ -101,7 +106,7 @@ func (a *Web) markFilesStay(ctx context.Context, rows []DownloadRow, names map[i
 	if !slices.ContainsFunc(rows, ask) {
 		return // no read when no row needs it
 	}
-	fs, err := database.Select[mediafiles.LibraryFolder](ctx, a.read(), "library_folders", "1 = 1")
+	fs, err := database.Select[mediafiles.LibraryFolder](ctx, a.read(), "library_folders", "stand_in = 0")
 	if err != nil {
 		return
 	}

@@ -45,6 +45,8 @@ type Target struct {
 	Edition     string
 	IDs         map[string]string
 	Naming      *mediafiles.NamingSettings
+	ReleaseName string // the grabbed release's name, when the download is a grab
+	oneVideo    bool   // the download holds a single video (movieName)
 }
 
 func (t Target) fileName(p releasename.Result, source string) string {
@@ -53,11 +55,14 @@ func (t Target) fileName(p releasename.Result, source string) string {
 		ns = *t.Naming
 	}
 	ext := filepath.Ext(source)
-	release := strings.TrimSuffix(filepath.Base(source), ext)
 	if !ns.RenameOnImport {
-		return EditionFileName(mediafiles.CleanWith(ns, release)+strings.ToLower(ext), t.Edition)
+		return EditionFileName(mediafiles.CleanWith(ns, strings.TrimSuffix(filepath.Base(source), ext))+strings.ToLower(ext), t.Edition)
 	}
+	release, p := t.movieName(source, p)
 	facts := mediafiles.FactsFrom(t.TitleName, t.Year, t.IDs, p, release, ext)
+	if facts.FrenchVersion == "" && mediafiles.UsesWord(ns.FilePattern, "french_version") {
+		facts.AddFrenchVersion(FrenchVersionOf(source))
+	}
 	if t.Edition != "" {
 		facts.Edition = t.Edition
 	}
@@ -100,6 +105,30 @@ func safeFolder(s string) string {
 		}
 	}
 	return strings.Join(parts, "/")
+}
+
+// showFolder is where a show's episodes go: its stored folder, which may
+// sit in a letter or genre folder (O/The Office), or a new one from the
+// naming settings when none is stored yet.
+func showFolder(ns mediafiles.NamingSettings, stored, name string, year int, ids map[string]string) string {
+	if f := safeFolder(stored); f != "" {
+		return f
+	}
+	return mediafiles.ShowFolderIn(ns, mediafiles.NameFacts{Title: name, Year: year, TMDB: ids["tmdb"], TVDB: ids["tvdb"], IMDB: ids["imdb"]})
+}
+
+// movieFolder is the folder a movie's file goes in, relative to its
+// Library folder: none for a movie kept flat (the file sits at the top of
+// a flat Library folder), else the Version's folder or a new one.
+func movieFolder(ver mediafiles.Version, lf mediafiles.LibraryFolder, title string, year int) string {
+	folder := safeFolder(ver.FolderName)
+	if folder == "" && lf.Flat {
+		return ""
+	}
+	if folder == "" || folder == "." || folder == ".." {
+		folder = FolderName(title, year)
+	}
+	return folder
 }
 
 // FolderName builds the library folder name for a title and year.
@@ -204,6 +233,8 @@ func Plan(cands []Candidate, t Target) []mediafiles.PlanStep {
 	ref := mediafiles.TitleRef{ID: t.TitleID, Name: t.TitleName, Aliases: t.Aliases, Year: t.Year}
 	var steps []mediafiles.PlanStep
 	var mains []int
+	videos := videoFiles(cands)
+	t.oneVideo = videoFiles(cands) == 1
 	for _, c := range cands {
 		ext := strings.ToLower(filepath.Ext(c.Path))
 		s := mediafiles.PlanStep{SourceFile: c.Path, TargetSlotIDs: []int64{}, Why: []string{}}
@@ -228,6 +259,12 @@ func Plan(cands []Candidate, t Target) []mediafiles.PlanStep {
 					}
 				}
 			}
+			if m.Title == nil {
+				if gp, gm, ok := withoutLeadGroup(filepath.Base(c.Path), releasename.Hints{Size: c.Size}, []mediafiles.TitleRef{ref}); ok {
+					p, m = gp, gm
+				}
+			}
+			m = grabbedMovie(c, p, m, t, ref, videos)
 			s.Confidence = confidence(m.Conf)
 			if m.Title == nil {
 				s.Method, s.Why = "refuse", []string{"does not match the Title: " + m.Detail}
@@ -414,8 +451,14 @@ func copyDirect(src, dst string) (err error) {
 	return out.Close()
 }
 
-// SameContent reports whether two files hold the same bytes.
+// SameContent compares only the first and last MiB of two files of the
+// given size. It is a quick check for a copy HolyArrs itself just wrote,
+// and it cannot tell apart two different files that share their ends.
 func SameContent(a, b string, size int64) bool { return sameContent(a, b, size) }
+
+// SameFullContent reports whether two files hold the same bytes, reading
+// both in full. Use it before removing the only other copy of a file.
+func SameFullContent(a, b string) bool { return sameFullContent(a, b) }
 
 func sameContent(a, b string, size int64) bool {
 	sum := func(p string) []byte {
@@ -447,21 +490,40 @@ func sameContent(a, b string, size int64) bool {
 	return x != nil && bytes.Equal(x, y)
 }
 
-// sameFullContent hashes both files in full and compares them.
+// sameFullContent hashes both files in full and compares them. Two names
+// of one file, or a name that is not a plain file, are never "the same
+// bytes": a caller that removes one would remove the only copy.
 func sameFullContent(a, b string) bool {
-	sum := func(p string) []byte {
-		f, err := os.Open(p)
-		if err != nil {
-			return nil
+	// Neither name may be a link or a pipe: they are checked before they
+	// are opened, since opening a pipe can block and a link leads elsewhere.
+	for _, p := range []string{a, b} {
+		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+			return false
 		}
-		defer f.Close()
+	}
+	fa, err := os.Open(a)
+	if err != nil {
+		return false
+	}
+	defer fa.Close()
+	fb, err := os.Open(b)
+	if err != nil {
+		return false
+	}
+	defer fb.Close()
+	sa, err1 := fa.Stat()
+	sb, err2 := fb.Stat()
+	if err1 != nil || err2 != nil || !sa.Mode().IsRegular() || !sb.Mode().IsRegular() || sa.Size() != sb.Size() || os.SameFile(sa, sb) {
+		return false
+	}
+	sum := func(f *os.File) []byte {
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
 			return nil
 		}
 		return h.Sum(nil)
 	}
-	x, y := sum(a), sum(b)
+	x, y := sum(fa), sum(fb)
 	return x != nil && bytes.Equal(x, y)
 }
 
@@ -498,6 +560,9 @@ func execute(steps []mediafiles.PlanStep, ops Ops, resumable map[string]time.Tim
 }
 
 func place(s mediafiles.PlanStep, ops Ops, resumeFrom time.Time) mediafiles.PlaceResult {
+	if s.Symlink {
+		return placeSymlink(s)
+	}
 	r := mediafiles.PlaceResult{SourceFile: s.SourceFile, PlacedBy: "none"}
 	sfi, err := os.Lstat(s.SourceFile)
 	if err != nil {
@@ -505,6 +570,9 @@ func place(s mediafiles.PlanStep, ops Ops, resumeFrom time.Time) mediafiles.Plac
 		return r
 	}
 	_, isLink := LinkedFile(s.SourceFile)
+	if res, done := linkStep(s, isLink, r); done {
+		return res
+	}
 	if !sfi.Mode().IsRegular() && !isLink {
 		r.Outcome, r.Error = "refused", "the source is not a plain file (a symlink or something else)"
 		return r
@@ -514,11 +582,11 @@ func place(s mediafiles.PlanStep, ops Ops, resumeFrom time.Time) mediafiles.Plac
 			r.Outcome, r.PlacedBy = "placed", "hardlink"
 			return r
 		}
-		if !resumeFrom.IsZero() && tfi.Mode().IsRegular() && !tfi.ModTime().Before(resumeFrom.Add(-2*time.Second)) && sameContent(s.SourceFile, s.TargetPath, sfi.Size()) {
-			r.Outcome, r.PlacedBy, r.FellBack = "placed", "copy", true
-			return r
-		}
-		// Another app may have placed the same file first; take it as ours.
+		// A resumed import's own copy, or the same file another app placed
+		// first, counts only when it matches in full: after this the
+		// download may be cleared, so a different file that shares its
+		// first and last MiB must not pass. One full compare covers both.
+		_ = resumeFrom
 		if tfi.Mode().IsRegular() && tfi.Size() == sfi.Size() && sameFullContent(s.SourceFile, s.TargetPath) {
 			r.Outcome, r.PlacedBy, r.FellBack = "placed", "copy", true
 			return r
@@ -644,7 +712,12 @@ type Importer struct {
 	Ops        Ops
 	SavePath   string
 	OnRejected func(ctx context.Context, slotID int64)
-	OnImported func(ctx context.Context, downloadID int64)
+	// OnDownloadRejected runs when an automatic movie import refused the
+	// whole download (nothing of it was placed), so it can leave its
+	// Downloader. OnRejected cannot find the download: the refusal has
+	// already cleared the Slot's active download.
+	OnDownloadRejected func(ctx context.Context, downloadID int64)
+	OnImported         func(ctx context.Context, downloadID int64)
 	// OnFilesGone runs when a finished download's files were all taken by
 	// another app before the import, so a rescan can link the copy that app
 	// placed in the Title's folder.
@@ -671,16 +744,13 @@ func (im *Importer) publish(topic string, data any) {
 var ErrEpisodeImport = errors.New("placing episodes is turned off; the download stays in the Downloader")
 
 // ErrPackWaiting is returned when every episode a season pack fetched a few
-// at a time waits for is still downloading; the download goes back to
-// downloading.
+// at a time waits for is still downloading; the download goes back to downloading.
 var ErrPackWaiting = errors.New("the season pack's episodes are still downloading; the download goes back to downloading")
 
 // ErrAlbumImport is returned when placing albums is turned off.
 var ErrAlbumImport = errors.New("placing albums is turned off; the download stays in the Downloader")
 
-var canImportAlbums = true
-
-var canImportEpisodes = true
+var canImportAlbums, canImportEpisodes = true, true
 
 // RequeueStranded queues again the downloads whose import never finished.
 func (im *Importer) RequeueStranded(ctx context.Context, enqueue func(ctx context.Context, downloadID int64)) (int, error) {

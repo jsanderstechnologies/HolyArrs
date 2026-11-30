@@ -16,14 +16,20 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 )
 
 // Invites.
 const (
-	InviteDays    = 7  // default life of an invite link
-	maxInviteDays = 30 // longest an invite may last
+	InviteDays    = 7    // default life of an invite link
+	maxInviteDays = 30   // longest an invite with an end may last
+	maxInviteUses = 1000 // most people a counted invite may take
 	invitePath    = "/invite/"
 )
+
+// noEnd is the expires_at of a link that never runs out. It is a real time
+// far away, so every "not ended yet" check reads the link as open.
+var noEnd = database.FormatTime(time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC))
 
 var errInviteGone = errors.New("invite gone")
 
@@ -43,6 +49,17 @@ type InviteView struct {
 	// MaxRating is the age-rating limit the new person gets ("" for none).
 	MaxRating     string `json:"max_rating"`
 	RatingCountry string `json:"rating_country"`
+	// MaxUses is how many people may join through the link (0 for no limit),
+	// Uses how many have, and Joined their names, oldest first.
+	MaxUses int      `json:"max_uses"`
+	Uses    int      `json:"uses"`
+	Joined  []string `json:"joined"`
+	// NeverExpires says the link has no end date; ExpiresAt is then far away.
+	NeverExpires bool `json:"never_expires"`
+	// MediaServer is the Jellyfin or Emby server the link makes an account
+	// on (0 for none); MediaServerName names it while it is connected.
+	MediaServer     int64  `json:"media_server"`
+	MediaServerName string `json:"media_server_name,omitempty"`
 }
 
 func (a *Auth) listInvites(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +74,18 @@ func (a *Auth) listInvites(w http.ResponseWriter, r *http.Request) {
 			n := webserver.NameFor(r.Context(), *out[i].UsedBy)
 			out[i].UsedBy = &n
 		}
+		for j := range out[i].Joined {
+			out[i].Joined[j] = webserver.NameFor(r.Context(), out[i].Joined[j])
+		}
+	}
+	var names map[int64]string
+	for i := range out {
+		if out[i].MediaServer != 0 {
+			if names == nil {
+				names = a.mediaServerNames(r.Context())
+			}
+			out[i].MediaServerName = names[out[i].MediaServer]
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"invites": out})
 }
@@ -67,12 +96,21 @@ func (a *Auth) makeInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	by, _ := webserver.From(r.Context())
 	var body struct {
-		Role          string    `json:"role"`
-		Perms         *[]string `json:"perms"`
-		Note          string    `json:"note"`
-		Days          int       `json:"days"`
-		MaxRating     string    `json:"max_rating"`
-		RatingCountry string    `json:"rating_country"`
+		Role  string    `json:"role"`
+		Perms *[]string `json:"perms"`
+		Note  string    `json:"note"`
+		// Days is how long the link lasts: left out for the default, 1 to 30,
+		// or 0 for a link with no end date.
+		Days          *int   `json:"days"`
+		MaxRating     string `json:"max_rating"`
+		RatingCountry string `json:"rating_country"`
+		// MaxUses is how many people the link takes: left out or 1 for one
+		// person, 0 for no limit.
+		MaxUses *int `json:"max_uses"`
+		// MediaServer makes each person's Jellyfin or Emby account on that
+		// server, seeing MediaLibraries (left out: every library).
+		MediaServer    int64     `json:"media_server"`
+		MediaLibraries *[]string `json:"media_libraries"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
 		fail(w, http.StatusBadRequest, `send {"role": "member", "perms": [...], "note": "...", "days": 7}`)
@@ -86,6 +124,14 @@ func (a *Auth) makeInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	perms := webserver.DefaultPerms(body.Role)
+	if body.Perms == nil && body.Role == webserver.RoleMember {
+		// Left out: what new people start with, as far as the inviter holds
+		// it. A Kid link asks only. Perms the inviter picks always win.
+		perms = slices.DeleteFunc(a.newPeoplePerms(r.Context()), func(p webserver.Perm) bool { return !by.Has(p) })
+		if metadata.NormRating(body.MaxRating) != "" {
+			perms = []webserver.Perm{webserver.PermAsk}
+		}
+	}
 	if body.Perms != nil {
 		var err error
 		if perms, err = readPerms(*body.Perms); err != nil {
@@ -105,29 +151,71 @@ func (a *Auth) makeInvite(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, err.Error())
 		return
 	}
-	if body.Days == 0 {
-		body.Days = InviteDays
+	days := InviteDays
+	if body.Days != nil {
+		days = *body.Days
 	}
-	if body.Days < 1 || body.Days > maxInviteDays {
+	never := days == 0
+	if days < 0 || days > maxInviteDays {
 		fail(w, http.StatusBadRequest, fmt.Sprintf("an invite lasts 1 to %d days", maxInviteDays))
 		return
+	}
+	maxUses := 1
+	if body.MaxUses != nil {
+		maxUses = *body.MaxUses
+	}
+	if maxUses < 0 || maxUses > maxInviteUses {
+		fail(w, http.StatusBadRequest, fmt.Sprintf("an invite takes 1 to %d people, or 0 for no limit", maxInviteUses))
+		return
+	}
+	// A standing link is easier to pass on than a one-time one, so it never
+	// hands out the admin role.
+	if body.Role == webserver.RoleAdmin && (maxUses != 1 || never) {
+		fail(w, http.StatusBadRequest, "an admin invite works once and has an end date")
+		return
+	}
+	// A link that never ends or takes anyone who has it can spread far beyond
+	// the people it was meant for, so only the owner makes one.
+	if (maxUses == 0 || never) && by.Role != webserver.RoleOwner {
+		fail(w, http.StatusForbidden, "only the owner can make a link with no end date or no limit")
+		return
+	}
+	var mediaLibs any
+	if body.MediaServer != 0 {
+		var code int
+		if mediaLibs, code, err = a.readInviteMedia(r.Context(), by.Role == webserver.RoleOwner, body.MediaServer, body.MediaLibraries); err != nil {
+			if code == http.StatusInternalServerError {
+				serverError(w, "invite", err)
+			} else {
+				fail(w, code, err.Error())
+			}
+			return
+		}
 	}
 	body.Note = truncate(strings.TrimSpace(body.Note), 100)
 	tok := token(32)
 	now := a.now()
-	expires := now.Add(time.Duration(body.Days) * 24 * time.Hour)
+	expires := database.FormatTime(now.Add(time.Duration(days) * 24 * time.Hour))
+	if never {
+		expires = noEnd
+	}
 	err = a.s.WriteCore(r.Context(), func(tx *sql.Tx) error {
-		return insertInvite(r.Context(), tx, sum(tok), database.FormatTime(now), by.UserID, body.Role, permsJSON(perms), body.Note, database.FormatTime(expires), maxRating, country)
+		return insertInvite(r.Context(), tx, sum(tok), database.FormatTime(now), by.UserID, body.Role, permsJSON(perms), body.Note, expires, maxRating, country, maxUses, body.MediaServer, mediaLibs)
 	})
 	if err != nil {
 		serverError(w, "invite", err)
 		return
 	}
 	log.Printf("auth: user %d made a %s invite", by.UserID, body.Role)
-	a.accountEvent(r, by.UserID, "invite_made", byName(r)+" made an invite for a new "+body.Role, map[string]any{"role": body.Role, "days": body.Days})
+	a.accountEvent(r, by.UserID, "invite_made", byName(r)+" made an invite for a new "+body.Role,
+		map[string]any{"role": body.Role, "days": days, "max_uses": maxUses, "media_server": body.MediaServer})
+	note := "This link is shown only now and works once."
+	if maxUses != 1 {
+		note = "This link is shown only now."
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": sum(tok), "path": invitePath + tok, "role": body.Role, "perms": perms,
-		"expires_at": database.FormatTime(expires), "note": "This link is shown only now and works once.",
-		"max_rating": maxRating, "rating_country": country})
+		"expires_at": expires, "never_expires": never, "max_uses": maxUses, "note": note,
+		"max_rating": maxRating, "rating_country": country, "media_server": body.MediaServer})
 }
 
 func (a *Auth) deleteInvite(w http.ResponseWriter, r *http.Request) {
@@ -139,7 +227,7 @@ func (a *Auth) deleteInvite(w http.ResponseWriter, r *http.Request) {
 	err := a.s.WriteCore(r.Context(), func(tx *sql.Tx) error {
 		// Admins may take back only their own invites.
 		var err error
-		n, err = deleteOpenInvite(r.Context(), tx, r.PathValue("id"), by.Role == webserver.RoleOwner, by.UserID)
+		n, err = deleteOpenInvite(r.Context(), tx, r.PathValue("id"), database.FormatTime(a.now()), by.Role == webserver.RoleOwner, by.UserID)
 		return err
 	})
 	if err != nil {
@@ -190,7 +278,13 @@ func (a *Auth) lookInvite(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "this invite link is used up, ended or wrong; ask for a new one")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"role": role, "note": note, "max_rating": maxRating, "rating_country": country})
+	out := map[string]any{"role": role, "note": note, "max_rating": maxRating, "rating_country": country}
+	// The join page says which account a password join also makes, and where
+	// to watch afterwards.
+	if m, _, found, err := a.inviteMedia(r.Context(), r.PathValue("token")); found && err == nil {
+		out["media"] = map[string]string{"kind": m.Kind, "name": m.Name, "web_url": m.WebURL}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // inviteUser reads an open invite inside a write and returns the new user it
@@ -228,7 +322,7 @@ func (a *Auth) acceptInvite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if msg := nameProblem(c.Name); msg != "" {
+	if msg := typedNameProblem(c.Name); msg != "" {
 		fail(w, http.StatusBadRequest, msg)
 		return
 	}
@@ -244,10 +338,37 @@ func (a *Auth) acceptInvite(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "this invite link is used up, ended or wrong; ask for a new one")
 		return
 	}
+	if !a.inviteJoins.allow(w, sum(tok), a.now()) {
+		return
+	}
 	h, err := hashPassword(c.Password, a.hash)
 	if err != nil {
 		serverError(w, "invite", err)
 		return
+	}
+	// An invite that makes a media server account makes it first, with the
+	// same name and password, once the name is known to be free here too.
+	media, libs, makes, err := a.inviteMedia(r.Context(), tok)
+	switch {
+	case errors.Is(err, errMediaGone):
+		fail(w, http.StatusServiceUnavailable, "the media server this invite makes an account on is not connected any more; ask whoever sent the link")
+		return
+	case err != nil:
+		serverError(w, "invite", err)
+		return
+	}
+	extID := ""
+	if makes {
+		if n, err := countUsersNamed(r.Context(), a.s.Read(), c.Name); err != nil {
+			serverError(w, "invite", err)
+			return
+		} else if n > 0 {
+			fail(w, http.StatusConflict, "that name is taken; pick another")
+			return
+		}
+		if extID, ok = a.makeMediaAccount(r.Context(), w, media, c.Name, c.Password, libs); !ok {
+			return
+		}
 	}
 	var id int64
 	err = a.s.WriteCore(r.Context(), func(tx *sql.Tx) error {
@@ -266,8 +387,19 @@ func (a *Auth) acceptInvite(w http.ResponseWriter, r *http.Request) {
 		if id, err = insertUserTx(tx, &u, domain.System); err != nil {
 			return err
 		}
+		if makes {
+			if err := a.linkMediaTx(r.Context(), tx, id, media, extID, c.Name); err != nil {
+				return err
+			}
+		}
 		return a.useInvite(tx, tok, id)
 	})
+	if err != nil && makes {
+		a.unmakeMediaAccount(r.Context(), media, extID)
+	}
+	if err == nil && makes && a.media.Linked != nil {
+		a.media.Linked()
+	}
 	switch {
 	case errors.Is(err, errInviteGone):
 		fail(w, http.StatusNotFound, "this invite link is used up, ended or wrong; ask for a new one")
